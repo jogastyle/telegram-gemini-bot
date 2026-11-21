@@ -276,16 +276,10 @@ def parse_bal(t):
     items = [{"msisdn": m.group(1), "balance": int(m.group(2)), "sale_lakh": int(m.group(3)), "stock_days": float(m.group(4))} for m in BAL_P.finditer(t)]
     return {"items": items} if items else None
 
-def save_mnp(t, ts, chat_id=None):
-    # Agar chat_id diya gaya hai aur wo aapke group ki nahi hai, toh seedha return kar jao
-    if chat_id is not None and str(chat_id) != str(GROUP_CHAT_ID):
-        print(f"❌ Ignored report from chat {chat_id} (Not your group)")
-        return
-    
+def save_mnp(t, ts):
     p = parse_mnp(t)
     if not p:
         return
-        
     get_db().insert_one({"text": t, "timestamp": ts, "date_str": ts_str(ts), "parsed": p})
 
 def save_bal(t, ts):
@@ -1560,8 +1554,8 @@ def handle(message):
             return
 
         # ===== MAIN GROUP + PRIVATE CHAT LOGIC =====
-          if message.chat.id == int(GROUP_CHAT_ID) and ("FTA MNP" in text or "FTD" in text):
-            save_mnp(text, msg_ts, chat_id=message.chat.id)
+        if message.chat.id == int(GROUP_CHAT_ID) and ("FTA MNP" in text or "FTD" in text):
+            save_mnp(text, msg_ts)
 
         if is_balance_report(text):
             p = save_bal(text, msg_ts)
