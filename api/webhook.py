@@ -3,14 +3,10 @@ from datetime import datetime, timedelta
 from groq import Groq
 from pymongo import MongoClient
 from flask import Flask, request
-from openai import OpenAI  # NAYA ADD KIYA
-import base64              # NAYA ADD KIYA
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 GROQ_KEY = os.environ.get("GROQ_KEY")
 MONGO_URL = os.environ.get("MONGO_URL")
-OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY") # NAYA ADD KIYA
-
 GROUP_CHAT_ID = "-1004368616206"
 DEFAULT_SR_GROUPS = ["-5276657355", "-5578221329", "-5474470195", "-5327059513"]
 BOT_USERNAME = "@DTR_Mainpuri_Bot"
@@ -40,13 +36,6 @@ MOTIVATION_THEMES = [
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 client = Groq(api_key=GROQ_KEY)
-
-# NAYA: OpenRouter Client for Vision
-client_openrouter = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=OPENROUTER_KEY
-) if OPENROUTER_KEY else None
-
 _db = None
 
 def get_db():
@@ -287,10 +276,16 @@ def parse_bal(t):
     items = [{"msisdn": m.group(1), "balance": int(m.group(2)), "sale_lakh": int(m.group(3)), "stock_days": float(m.group(4))} for m in BAL_P.finditer(t)]
     return {"items": items} if items else None
 
-def save_mnp(t, ts):
+def save_mnp(t, ts, chat_id=None):
+    # Agar chat_id diya gaya hai aur wo aapke group ki nahi hai, toh seedha return kar jao
+    if chat_id is not None and str(chat_id) != str(GROUP_CHAT_ID):
+        print(f"❌ Ignored report from chat {chat_id} (Not your group)")
+        return
+    
     p = parse_mnp(t)
     if not p:
         return
+        
     get_db().insert_one({"text": t, "timestamp": ts, "date_str": ts_str(ts), "parsed": p})
 
 def save_bal(t, ts):
@@ -825,91 +820,691 @@ def stock_chk(th=3):
         n = MSISDN_MAP.get(it["msisdn"], it["msisdn"])
         lines.append(f"🔹 {n}: {it['stock_days']} din")
     return "\n".join(lines)
-    
-# ==================== AI VISION (PHOTO REPORT) ====================
 
-def encode_image(image_path):
-    with open(image_path, "rb") as image_file:
-        return base64.b64encode(image_file.read()).decode('utf-8')
+def projection(period="day"):
+    ws, we = get_wh()
+    now = datetime.now()
+    today = now.date()
+    if period == "day":
+        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+        if not reps:
+            return "⚠️ Aaj koi report nahi aayi."
+        first = datetime.fromtimestamp(reps[0]["timestamp"] + IST)
+        last = datetime.fromtimestamp(reps[-1]["timestamp"] + IST)
+        p = reps[-1].get("parsed") or parse_mnp(reps[-1].get("text", ""))
+        u = p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+        m = p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+        t = (p.get("total") or {}).get("total", 0)
+        ch = last.hour + last.minute/60
+        sh = max(first.hour + first.minute/60, ws)
+        el = max(0.5, ch - sh)
+        rem = max(0, we - ch)
+        if rem <= 0:
+            return f"📈 FTD Projection (Aaj ka final - working hours khatam)\n\n🔵 Uday: {u}\n🔴 Maa Vaishno: {m}\n🎯 Total: {t}"
+        pu = int(u/el*(el+rem))
+        pm = int(m/el*(el+rem))
+        pt = int(t/el*(el+rem))
+        return f"📈 FTD Projection\n\nAbhi tak ({last.strftime('%H:%M')}):\n🔵 Uday: {u}\n🔴 Maa Vaishno: {m}\n🎯 Total: {t}\n\nExpected ({int(we)}:00 tak):\n🔵 Uday: ~{pu}\n🔴 Maa Vaishno: ~{pm}\n🎯 Total: ~{pt}"
+    return "❌ Period samjha nahi."
 
-@bot.message_handler(content_types=['photo'])
-def handle_photo(message):
+def proj_week():
+    now = datetime.now()
+    today = now.date()
+    mon = today - timedelta(days=today.weekday())
+    um = datetime.combine(mon, datetime.min.time()).timestamp() - IST
+    reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+    daily = {}
+    for r in reps:
+        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+    u_sofar = 0; m_sofar = 0; dd = 0
+    for r in daily.values():
+        p = parse_mnp(r.get("text", ""))
+        if p:
+            u_sofar += p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+            m_sofar += p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+            dd += 1
+    t_sofar = u_sofar + m_sofar
+    rd = 7 - today.weekday() - 1
+    u_avg = int(u_sofar/dd) if dd else 0
+    m_avg = int(m_sofar/dd) if dd else 0
+    u_exp = int(u_sofar + u_avg * rd)
+    m_exp = int(m_sofar + m_avg * rd)
+    t_exp = u_exp + m_exp
+    lines = ["📊 Weekly Projection", "", f"Abhi tak ({dd} din):", f"🔵 Uday: {u_sofar}", f"🔴 Maa Vaishno: {m_sofar}", f"🎯 Total: {t_sofar}", "", "📊 Daily Avg:", f"🔵 Uday: {u_avg}/din", f"🔴 Maa Vaishno: {m_avg}/din", "", f"📈 Expected ({rd} din baaki):", f"🔵 Uday: ~{u_exp}", f"🔴 Maa Vaishno: ~{m_exp}", f"🎯 Total: ~{t_exp}"]
+    wt_u = get_target("uday", "week")
+    wt_m = get_target("mv", "week")
+    if wt_u or wt_m:
+        lines.append("")
+        lines.append("🎯 Week Target:")
+        if wt_u: lines.append(f"🔵 Uday: {wt_u}")
+        if wt_m: lines.append(f"🔴 Maa Vaishno: {wt_m}")
+        lines.append("")
+        lines.append("⚖️ Target vs Projection:")
+        if wt_u:
+            pct = int(u_exp/wt_u*100); diff = u_exp - wt_u
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔵 Uday: {u_exp}/{wt_u} ({pct}%) — {mark}")
+        if wt_m:
+            pct = int(m_exp/wt_m*100); diff = m_exp - wt_m
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔴 Maa Vaishno: {m_exp}/{wt_m} ({pct}%) — {mark}")
+    return "\n".join(lines)
+
+def proj_month():
+    now = datetime.now()
+    today = now.date()
+    ms = today.replace(day=1)
+    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+    daily = {}
+    for r in reps:
+        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+    u_sofar = 0; m_sofar = 0; dd = 0
+    for r in daily.values():
+        p = parse_mnp(r.get("text", ""))
+        if p:
+            u_sofar += p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+            m_sofar += p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+            dd += 1
+    t_sofar = u_sofar + m_sofar
+    nm = today.replace(year=today.year+1, month=1, day=1) if today.month == 12 else today.replace(month=today.month+1, day=1)
+    dim = (nm - ms).days
+    rd = dim - today.day
+    u_avg = int(u_sofar/dd) if dd else 0
+    m_avg = int(m_sofar/dd) if dd else 0
+    u_exp = int(u_sofar + u_avg * rd)
+    m_exp = int(m_sofar + m_avg * rd)
+    t_exp = u_exp + m_exp
+    lines = [f"📅 MTD Projection ({ms.strftime('%b %Y')})", "", f"Abhi tak ({dd} din):", f"🔵 Uday: {u_sofar}", f"🔴 Maa Vaishno: {m_sofar}", f"🎯 Total: {t_sofar}", "", "📊 Daily Avg:", f"🔵 Uday: {u_avg}/din", f"🔴 Maa Vaishno: {m_avg}/din", "", f"📈 Expected ({rd} din baaki):", f"🔵 Uday: ~{u_exp}", f"🔴 Maa Vaishno: ~{m_exp}", f"🎯 Total: ~{t_exp}"]
+    mt_u = get_target("uday", "month")
+    mt_m = get_target("mv", "month")
+    if mt_u or mt_m:
+        lines.append("")
+        lines.append("🎯 Month Target:")
+        if mt_u: lines.append(f"🔵 Uday: {mt_u}")
+        if mt_m: lines.append(f"🔴 Maa Vaishno: {mt_m}")
+        lines.append("")
+        lines.append("⚖️ Target vs Projection:")
+        if mt_u:
+            pct = int(u_exp/mt_u*100); diff = u_exp - mt_u
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔵 Uday: {u_exp}/{mt_u} ({pct}%) — {mark}")
+        if mt_m:
+            pct = int(m_exp/mt_m*100); diff = m_exp - mt_m
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔴 Maa Vaishno: {m_exp}/{mt_m} ({pct}%) — {mark}")
+    return "\n".join(lines)
+
+def proj_till(dy, mon_num):
+    now = datetime.now()
+    today = now.date()
     try:
-        is_priv = message.chat.type == "private"
-        caption = message.caption or ""
-        is_tag = BOT_USERNAME.lower() in caption.lower()
-        
-        if not is_priv and not is_tag:
-            return 
+        target_date = datetime(today.year, mon_num, dy).date()
+    except:
+        return "❌ Galat date."
+    if target_date < today:
+        return f"❌ {dy} {target_date.strftime('%b')} ki date nikal gayi."
+    days_until = (target_date - today).days
+    ms = today.replace(day=1)
+    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+    daily = {}
+    for r in reps:
+        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+    u_sofar = 0; m_sofar = 0; dd = 0
+    for r in daily.values():
+        p = parse_mnp(r.get("text", ""))
+        if p:
+            u_sofar += p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+            m_sofar += p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+            dd += 1
+    if dd == 0:
+        return "❌ Koi data nahi hai."
+    t_sofar = u_sofar + m_sofar
+    u_avg = int(u_sofar / dd)
+    m_avg = int(m_sofar / dd)
+    u_exp = int(u_sofar + u_avg * days_until)
+    m_exp = int(m_sofar + m_avg * days_until)
+    t_exp = u_exp + m_exp
+    target_str = target_date.strftime("%d %b")
+    lines = [f"📈 Projection till {target_str}", "", f"Aaj tak ({dd} din):", f"🔵 Uday: {u_sofar}", f"🔴 Maa Vaishno: {m_sofar}", f"🎯 Total: {t_sofar}", "", f"📈 Expected till {target_str} ({days_until} din baaki):", f"🔵 Uday: ~{u_exp}", f"🔴 Maa Vaishno: ~{m_exp}", f"🎯 Total: ~{t_exp}"]
+    return "\n".join(lines)
 
-        user_prompt = caption.replace(BOT_USERNAME, "").strip()
-        if not user_prompt:
-            user_prompt = "Distributor wise 4G PIPO % nikaalo. Jiska 100% se kam hai usko strict warning do."
+def growth(period="week"):
+    now = datetime.now(); today = now.date()
+    def sp(a, b):
+        reps = list(get_db().find({"timestamp": {"$gte": a, "$lte": b}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+        daily = {}
+        for r in reps:
+            daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        tt = 0
+        for r in daily.values():
+            p = parse_mnp(r.get("text", ""))
+            if p: tt += (p.get("total") or {}).get("total", 0)
+        return tt
+    if period == "week":
+        dsm = today.weekday()
+        tm = today - timedelta(days=dsm)
+        lm = tm - timedelta(days=7)
+        ts = datetime.combine(tm, datetime.min.time()).timestamp() - IST
+        ls = datetime.combine(lm, datetime.min.time()).timestamp() - IST
+        dd = dsm + 1
+        lae = lm + timedelta(days=dd-1)
+        lae_ts = datetime.combine(lae, datetime.max.time()).timestamp() - IST
+        tt = sp(ts, now.timestamp())
+        lt = sp(ls, lae_ts)
+        g = int((tt-lt)/lt*100) if lt else 0
+        arrow = "📈" if g >= 0 else "📉"
+        return f"{arrow} Growth Rate (Week)\n\nThis week ({dd} din): {tt}\nLast week (same days): {lt}\nGrowth: {'+' if g>=0 else ''}{g}%"
+    elif period == "month":
+        tms = today.replace(day=1)
+        lms = tms.replace(year=tms.year-1, month=12) if tms.month == 1 else tms.replace(month=tms.month-1)
+        ts = datetime.combine(tms, datetime.min.time()).timestamp() - IST
+        ls = datetime.combine(lms, datetime.min.time()).timestamp() - IST
+        lae = lms + timedelta(days=today.day-1)
+        lae_ts = datetime.combine(lae, datetime.max.time()).timestamp() - IST
+        tt = sp(ts, now.timestamp())
+        lt = sp(ls, lae_ts)
+        g = int((tt-lt)/lt*100) if lt else 0
+        arrow = "📈" if g >= 0 else "📉"
+        return f"{arrow} Growth Rate (Month)\n\nThis month ({today.day} din): {tt}\nLast month (same days): {lt}\nGrowth: {'+' if g>=0 else ''}{g}%"
+    return "❌ Period samjha nahi."
 
-        status_msg = bot.reply_to(message, "🤖 AI report ko padh raha hai, please wait...")
-        
-        file_info = bot.get_file(message.photo[-1].file_id)
-        downloaded_file = bot.download_file(file_info.file_path)
-        file_path = "temp_report.jpg"
-        with open(file_path, 'wb') as new_file:
-            new_file.write(downloaded_file)
+def day_ach():
+    now = datetime.now()
+    today = now.date()
+    utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+    reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
+    if not reps:
+        return "❌ Aaj koi report nahi aayi."
+    p = reps[0].get("parsed") or parse_mnp(reps[0].get("text", ""))
+    if not p:
+        return "❌ Report parse nahi ho paayi."
+    u = p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+    m = p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+    t = u + m
+    lines = ["📊 FTD Achievement", ""]
+    lines.append(f"Latest: {reps[0].get('date_str', '')}")
+    lines.append("")
+    lines.append(f"🔵 Uday: {u}")
+    lines.append(f"🔴 Maa Vaishno: {m}")
+    lines.append(f"🎯 Total: {t}")
+    tu = get_target("uday", "day")
+    tm = get_target("mv", "day")
+    if tu or tm:
+        lines.append("")
+        lines.append("🎯 Daily Target:")
+        if tu: lines.append(f"🔵 Uday: {tu}")
+        if tm: lines.append(f"🔴 Maa Vaishno: {tm}")
+        lines.append("")
+        lines.append("⚖️ Target vs Achievement:")
+        if tu:
+            pct = int(u / tu * 100) if tu else 0
+            diff = u - tu
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔵 Uday: {u}/{tu} ({pct}%) — {mark}")
+        if tm:
+            pct = int(m / tm * 100) if tm else 0
+            diff = m - tm
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔴 Maa Vaishno: {m}/{tm} ({pct}%) — {mark}")
+    return "\n".join(lines)
 
-        base64_image = encode_image(file_path)
+def week_ach():
+    now = datetime.now(); today = now.date()
+    mon = today - timedelta(days=today.weekday())
+    um = datetime.combine(mon, datetime.min.time()).timestamp() - IST
+    reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+    daily = {}
+    for r in reps:
+        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+    u_sofar = 0; m_sofar = 0; dd = 0
+    for r in daily.values():
+        p = parse_mnp(r.get("text", ""))
+        if p:
+            u_sofar += p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+            m_sofar += p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+            dd += 1
+    t_sofar = u_sofar + m_sofar
+    u_avg = int(u_sofar/dd) if dd else 0
+    m_avg = int(m_sofar/dd) if dd else 0
+    lines = ["📊 Weekly Achievement", "", f"Abhi tak ({dd} din):", f"🔵 Uday: {u_sofar}", f"🔴 Maa Vaishno: {m_sofar}", f"🎯 Total: {t_sofar}", "", "📊 Daily Avg:", f"🔵 Uday: {u_avg}/din", f"🔴 Maa Vaishno: {m_avg}/din"]
+    wt_u = get_target("uday", "week")
+    wt_m = get_target("mv", "week")
+    if wt_u or wt_m:
+        lines.append("")
+        lines.append("🎯 Week Target:")
+        if wt_u: lines.append(f"🔵 Uday: {wt_u}")
+        if wt_m: lines.append(f"🔴 Maa Vaishno: {wt_m}")
+        lines.append("")
+        lines.append("⚖️ Target vs Achievement:")
+        if wt_u:
+            pct = int(u_sofar/wt_u*100); diff = u_sofar - wt_u
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔵 Uday: {u_sofar}/{wt_u} ({pct}%) — {mark}")
+        if wt_m:
+            pct = int(m_sofar/wt_m*100); diff = m_sofar - wt_m
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔴 Maa Vaishno: {m_sofar}/{wt_m} ({pct}%) — {mark}")
+    return "\n".join(lines)
 
-        system_prompt = """
-        Tum ek strict aur analytical Sales Manager ho. 
-        Image mein di gayi report ko dhyan se padho. Yeh 4G PIPO ki report hai.
-        
-        Calculation Logic (Step-by-step karein):
-        1. Distributor ka naam nikaalo (Channel Name).
-        2. Current 4G PIPO % nikaalo (4G PIPO section ke andar jo %MTD PIP likha hai).
-        3. Current 4G MTD nikaalo (4G PIPO ke andar MTD column).
-        4. Target MTD = Current 4G MTD / (Current 4G PIPO % / 100).
-        5. Total Gap = Target MTD - Current 4G MTD.
-        6. User ke caption se "Din" (Days) nikaalo (agar nahi likha toh 1 din maan lo).
-        7. Daily Extra Required = Total Gap / Days.
-        8. Current Daily Average = Current 4G MTD / 16 (Report ki date 16 hai, isliye 16 se divide karein).
-        9. Total Daily Target = Current Daily Average + Daily Extra Required.
+def month_ach():
+    now = datetime.now(); today = now.date()
+    ms = today.replace(day=1)
+    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+    daily = {}
+    for r in reps:
+        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+    u_sofar = 0; m_sofar = 0; dd = 0
+    for r in daily.values():
+        p = parse_mnp(r.get("text", ""))
+        if p:
+            u_sofar += p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+            m_sofar += p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+            dd += 1
+    t_sofar = u_sofar + m_sofar
+    u_avg = int(u_sofar/dd) if dd else 0
+    m_avg = int(m_sofar/dd) if dd else 0
+    lines = [f"📅 MTD Achievement ({ms.strftime('%b %Y')})", "", f"Abhi tak ({dd} din):", f"🔵 Uday: {u_sofar}", f"🔴 Maa Vaishno: {m_sofar}", f"🎯 Total: {t_sofar}", "", "📊 Daily Avg:", f"🔵 Uday: {u_avg}/din", f"🔴 Maa Vaishno: {m_avg}/din"]
+    mt_u = get_target("uday", "month")
+    mt_m = get_target("mv", "month")
+    if mt_u or mt_m:
+        lines.append("")
+        lines.append("🎯 Month Target:")
+        if mt_u: lines.append(f"🔵 Uday: {mt_u}")
+        if mt_m: lines.append(f"🔴 Maa Vaishno: {mt_m}")
+        lines.append("")
+        lines.append("⚖️ Target vs Achievement:")
+        gap_u = max(0, mt_u - u_sofar) if mt_u else 0
+        gap_m = max(0, mt_m - m_sofar) if mt_m else 0
+        if mt_u:
+            pct = int(u_sofar/mt_u*100); diff = u_sofar - mt_u
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔵 Uday: {u_sofar}/{mt_u} ({pct}%) — {mark}")
+        if mt_m:
+            pct = int(m_sofar/mt_m*100); diff = m_sofar - mt_m
+            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+            lines.append(f"🔴 Maa Vaishno: {m_sofar}/{mt_m} ({pct}%) — {mark}")
 
-        Output Format (Hinglish mein, short aur punchy):
-        - Distributor ka naam.
-        - Abhi ka PIPO % aur MTD.
-        - 100% ke liye Total Gap (kitne numbers chahiye).
-        - Agar [Days] din mein karna hai, toh unko apne current daily average ke UPAR rozana extra [Daily Extra Required] numbers karne padenge.
-        - Total rozana target [Total Daily Target] numbers ka hoga.
-        - Ek strict warning: 'Aapka PIPO kam hai, competition aage nikal jayega, turant plan banaiye!'
-        """
+        if gap_u == 0 and gap_m == 0:
+            lines.append("")
+            lines.append("🎉 Sab targets pura ho gaye — koi gap nahi!")
 
-        if not client_openrouter:
-            bot.reply_to(message, "❌ OpenRouter API Key nahi mili. Environment variables check karein.")
-            return
+        lines.append("")
+        lines.append("⚠️ Ye ach 59109 k aadhar par hai — kripya ise final achievement na maane. Final achievement Akash Sir se lein!!")
+    return "\n".join(lines)
 
-        completion = client_openrouter.chat.completions.create(
-            model="qwen/qwen-2.5-vl-72b-instruct:free",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": [
-                    {"type": "text", "text": user_prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
-                ]}
-            ],
-            temperature=0.1,
-            max_tokens=1024
-        )
 
-        ai_response = completion.choices[0].message.content
+def gap_daily_calc():
+    now = datetime.now(); today = now.date()
+    ms = today.replace(day=1)
+    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+    daily = {}
+    for r in reps:
+        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+    u_sofar = 0; m_sofar = 0; dd = 0
+    for r in daily.values():
+        p = parse_mnp(r.get("text", ""))
+        if p:
+            u_sofar += p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+            m_sofar += p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+            dd += 1
 
-        bot.delete_message(message.chat.id, status_msg.message_id)
-        bot.reply_to(message, f"📊 **Manager's Analysis:**\n\n{ai_response}", parse_mode="Markdown")
+    mt_u = get_target("uday", "month")
+    mt_m = get_target("mv", "month")
 
+    if not mt_u and not mt_m:
+        return "❌ Koi month target set nahi hai.\n\nSet karne ke liye:\n`uday month target 1000`\n`mv month target 800`"
+
+    u_avg = int(u_sofar/dd) if dd else 0
+    m_avg = int(m_sofar/dd) if dd else 0
+
+    gap_u = max(0, mt_u - u_sofar) if mt_u else 0
+    gap_m = max(0, mt_m - m_sofar) if mt_m else 0
+
+    next_month = (ms.replace(day=28) + timedelta(days=4)).replace(day=1)
+    days_in_month = (next_month - ms).days
+    remaining_days = days_in_month - today.day
+
+    lines = [f"🎯 Daily Required as per Gap", f"📅 {ms.strftime('%b %Y')}", ""]
+
+    lines.append("⚖️ Target vs Achievement:")
+    if mt_u:
+        pct = int(u_sofar/mt_u*100) if mt_u else 0
+        gap_mark = f"gap {gap_u} ❌" if gap_u > 0 else "✅ achieved"
+        lines.append(f"🔵 Uday: {u_sofar}/{mt_u} ({pct}%) — {gap_mark}")
+    if mt_m:
+        pct = int(m_sofar/mt_m*100) if mt_m else 0
+        gap_mark = f"gap {gap_m} ❌" if gap_m > 0 else "✅ achieved"
+        lines.append(f"🔴 Maa Vaishno: {m_sofar}/{mt_m} ({pct}%) — {gap_mark}")
+
+    if gap_u == 0 and gap_m == 0:
+        lines.append("")
+        lines.append("🎉 Sab targets already achieved — koi gap nahi!")
+        lines.append("")
+        lines.append("⚠️ Ye ach 59109 k aadhar par hai — kripya ise final achievement na maane. Final achievement Akash Sir se lein!!")
+        return "\n".join(lines)
+
+    lines.append("")
+    if remaining_days > 0:
+        end_date = next_month - timedelta(days=1)
+        start_remain = today + timedelta(days=1)
+        lines.append(f"📅 Bache Hue Din: {remaining_days} ({start_remain.strftime('%d %b')} - {end_date.strftime('%d %b')})")
+        lines.append("")
+        lines.append("📈 Daily Required (gap pura karne ke liye):")
+        lines.append("")
+        total_req = 0
+        if gap_u > 0:
+            req_u = gap_u / remaining_days
+            req_u_str = f"{req_u:.0f}" if req_u == int(req_u) else f"{req_u:.1f}"
+            extra_u = req_u - u_avg
+            lines.append("🔵 Uday Comm Agr:")
+            lines.append(f"   {gap_u} ÷ {remaining_days} = ~{req_u_str}/din")
+            lines.append(f"   Current: {u_avg}/din")
+            if extra_u > 0:
+                extra_str = f"{extra_u:.0f}" if extra_u == int(extra_u) else f"{extra_u:.1f}"
+                lines.append(f"   → +{extra_str}/din extra push chahiye")
+            lines.append("")
+            total_req += req_u
+        if gap_m > 0:
+            req_m = gap_m / remaining_days
+            req_m_str = f"{req_m:.0f}" if req_m == int(req_m) else f"{req_m:.1f}"
+            extra_m = req_m - m_avg
+            lines.append("🔴 Maa Vaishno Telecom:")
+            lines.append(f"   {gap_m} ÷ {remaining_days} = ~{req_m_str}/din")
+            lines.append(f"   Current: {m_avg}/din")
+            if extra_m > 0:
+                extra_str = f"{extra_m:.0f}" if extra_m == int(extra_m) else f"{extra_m:.1f}"
+                lines.append(f"   → +{extra_str}/din extra push chahiye")
+            lines.append("")
+            total_req += req_m
+        total_req_str = f"{total_req:.0f}" if total_req == int(total_req) else f"{total_req:.1f}"
+        lines.append(f"🎯 Total Required: ~{total_req_str}/din")
+    else:
+        lines.append("📅 Aaj Month ka Last Day Hai")
+        lines.append("")
+        lines.append("🎯 Aaj Hi Gap Pura Karna Hai:")
+        if gap_u > 0:
+            lines.append(f"🔵 Uday: {gap_u} aur chahiye")
+        if gap_m > 0:
+            lines.append(f"🔴 Maa Vaishno: {gap_m} aur chahiye")
+
+    lines.append("")
+    lines.append("⚠️ Ye ach 59109 k aadhar par hai — kripya ise final achievement na maane. Final achievement Akash Sir se lein!!")
+    return "\n".join(lines)
+
+
+def send_mtd_with_btn(chat_id, reply_to_msg=None):
+    text = month_ach()
+    mt_u = get_target("uday", "month")
+    mt_m = get_target("mv", "month")
+    if mt_u or mt_m:
+        from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+        kb = InlineKeyboardMarkup(row_width=1)
+        kb.add(InlineKeyboardButton("📊 Daily Required as per Gap", callback_data="gap_daily"))
+        if reply_to_msg:
+            bot.reply_to(reply_to_msg, text, reply_markup=kb)
+        else:
+            bot.send_message(chat_id, text, reply_markup=kb)
+    else:
+        if reply_to_msg:
+            bot.reply_to(reply_to_msg, text)
+        else:
+            bot.send_message(chat_id, text)
+
+
+def cust_rep(dist, days=7):
+    d = daily_data(days)
+    dl = dist.lower()
+    if "uday" in dl:
+        vals = d["uday"]; n = "Uday Comm Agr"; em = "🔵"
+    elif "vaishno" in dl or "mv" in dl:
+        vals = d["mv"]; n = "Maa Vaishno Telecom"; em = "🔴"
+    else:
+        return f"❌ Distributor '{dist}' nahi pehchana."
+    tot = sum(vals)
+    dd = len([v for v in vals if v > 0])
+    av = int(tot/dd) if dd else 0
+    bi = vals.index(max(vals)) if vals else 0
+    lines = [f"{em} {n} - Last {days} Days", "", f"Total: {tot}", f"Daily avg: {av}/din", f"Best day: {d['labels'][bi]} ({max(vals)})", "", "Daily breakdown:"]
+    for i, l in enumerate(d["labels"]):
+        lines.append(f"• {l}: {vals[i]}")
+    return "\n".join(lines)
+
+def dist_cmp(days=7, today_only=False):
+    if today_only: days = 1
+    d = daily_data(days)
+    ut = sum(d["uday"]); mt = sum(d["mv"])
+    if ut == 0 and mt == 0:
+        return "❌ Koi data nahi."
+    t = ut + mt
+    up = int(ut/t*100) if t else 0
+    mp = int(mt/t*100) if t else 0
+    ua = int(ut/days); ma = int(mt/days)
+    ubi = d["uday"].index(max(d["uday"])) if d["uday"] else 0
+    mbi = d["mv"].index(max(d["mv"])) if d["mv"] else 0
+    w = "🔵 Uday Comm Agr" if ut > mt else ("🔴 Maa Vaishno Telecom" if mt > ut else "Tie")
+    hdr = "⚖️ Distributor Comparison (AAJ)" if today_only else f"⚖️ Distributor Comparison (last {days} days)"
+    return "\n".join([hdr, "", f"🔵 Uday Comm Agr: {ut} ({up}%)", f"   Avg: {ua}/din | Best: {d['labels'][ubi]} ({max(d['uday'])})", "", f"🔴 Maa Vaishno: {mt} ({mp}%)", f"   Avg: {ma}/din | Best: {d['labels'][mbi]} ({max(d['mv'])})", "", f"🏆 Winner: {w}"])
+
+# ==================== SR ENDPOINTS ====================
+@app.route('/sr-10am', methods=['GET'])
+def sr_10am():
+    try:
+        send_to_sr_groups("📋 Aaj ki open SR report download karli??\n\nKitni SR hai??\n\nNahi kari to abhi karo!!")
+        return "Sent", 200
     except Exception as e:
-        try:
-            bot.reply_to(message, f"❌ Error aaya: {str(e)}")
-        except:
-            pass
-    finally:
-        if os.path.exists("temp_report.jpg"):
-            os.remove("temp_report.jpg")
+        return "Error: " + str(e), 500
+
+@app.route('/sr-2pm', methods=['GET'])
+def sr_2pm():
+    try:
+        send_to_sr_groups("⏰ Aaj ki panding SR Close ho gi??\n\nAgar nahi to 5 bje se pahle close karo or final data bhejo!!")
+        return "Sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/sr-5pm', methods=['GET'])
+def sr_5pm():
+    try:
+        send_to_sr_groups("🚨 Sari SR complete ho gi??\n\nKoi ZI to panding nhi hai?\n\nAgar nahi to remark bhejo!!")
+        return "Sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/check-performance', methods=['GET'])
+def chk_perf():
+    try:
+        t = perf_alert()
+        if t.startswith("❌") or t.startswith("⚠️"):
+            bot.send_message(GROUP_CHAT_ID, t)
+            return "No action", 200
+        if "Sab targets pura" in t:
+            return "All targets achieved", 200
+        bot.send_message(GROUP_CHAT_ID, t)
+        return "Alert sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/daily-quote', methods=['GET'])
+def daily_quote():
+    try:
+        bot.send_message(GROUP_CHAT_ID, "🌅 Good Morning Team")
+        time.sleep(1)
+        today = datetime.now().strftime("%d %B %Y")
+        day_name = datetime.now().strftime("%A")
+        theme = random.choice(MOTIVATION_THEMES)
+        r = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": "You are a creative Hindi motivational writer. Write ONLY in Devanagari script. Write exactly 2-3 lines. NO greeting, NO author name, NO English words, NO theme mention. Every message must be UNIQUE and FRESH - never repeat previous lines. Be creative."},
+                {"role": "user", "content": f"Aaj {day_name}, {today} hai. Theme: {theme}. Is theme par ek BILKUL NAYA 2-3 line ka motivational message likho jo pehle kabhi use na hua ho. Koi purani line repeat mat karna. Fresh and unique message do."}
+            ], model="openai/gpt-oss-20b")
+        bot.send_message(GROUP_CHAT_ID, "💪 " + r.choices[0].message.content.strip())
+        return "Sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/weekly-summary', methods=['GET'])
+def weekly_ep():
+    try:
+        bot.send_message(GROUP_CHAT_ID, weekly_sum())
+        return "Sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/save-report', methods=['POST'])
+def save_ep():
+    try:
+        data = request.get_json(force=True, silent=True) or request.form.to_dict()
+        txt = data.get("text", "").strip()
+        if not txt:
+            return "No text", 400
+        save_mnp(txt, time.time())
+        return "Saved", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/noon-check', methods=['GET'])
+def noon_check():
+    try:
+        s = get_settings()
+        tu = s.get("target_day_uday", 0)
+        tm = s.get("target_day_mv", 0)
+        today = datetime.now().date()
+        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
+        u = 0; m = 0
+        if reps:
+            p = reps[0].get("parsed") or parse_mnp(reps[0].get("text", ""))
+            if p:
+                u = p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+                m = p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+        msg = "☀️ 12 PM Reminder\n\nAbhi aadha din baaki hai — speed badaiye!!\nAaj ka target miss nahi karna hai.\n\n"
+        msg += f"🔵 Uday: {u}/{tu}\n🔴 Maa Vaishno: {m}/{tm}"
+        bot.send_message(GROUP_CHAT_ID, msg)
+        return "Sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/peak-alert', methods=['GET'])
+def peak_alert():
+    try:
+        s = get_settings()
+        tu = s.get("target_day_uday", 0)
+        tm = s.get("target_day_mv", 0)
+        today = datetime.now().date()
+        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
+        u = 0; m = 0
+        if reps:
+            p = reps[0].get("parsed") or parse_mnp(reps[0].get("text", ""))
+            if p:
+                u = p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+                m = p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+        msg = "⚡ 4 PM Peak Hours Alert\n\nPuri speed up guys...\n\n"
+        msg += f"🔵 Uday: {u}/{tu}\n🔴 Maa Vaishno: {m}/{tm}"
+        bot.send_message(GROUP_CHAT_ID, msg)
+        return "Sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/night-summary', methods=['GET'])
+def night_summary():
+    try:
+        s = get_settings()
+        tu = s.get("target_day_uday", 0)
+        tm = s.get("target_day_mv", 0)
+        today = datetime.now().date()
+        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
+        if not reps:
+            bot.send_message(GROUP_CHAT_ID, "🌙 Aaj koi report nahi aayi.")
+            return "No report", 200
+        p = reps[0].get("parsed") or parse_mnp(reps[0].get("text", ""))
+        u = p["distributors"].get("Uday Comm Agr", {}).get("total", 0)
+        m = p["distributors"].get("Maa Vaishno Telecom", {}).get("total", 0)
+        t = u + m
+        lines = ["🌙 Aaj ka Final Summary", ""]
+        u_mark = "✅" if tu and u >= tu else ("❌ gap " + str(tu - u) if tu else "")
+        m_mark = "✅" if tm and m >= tm else ("❌ gap " + str(tm - m) if tm else "")
+        lines.append(f"🔵 Uday: {u}/{tu} {u_mark}")
+        lines.append(f"🔴 Maa Vaishno: {m}/{tm} {m_mark}")
+        lines.append(f"🎯 Total: {t}")
+        bot.send_message(GROUP_CHAT_ID, "\n".join(lines))
+        return "Sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/report-missing', methods=['GET'])
+def report_missing():
+    try:
+        now = datetime.now()
+        hr = now.hour
+        if hr < 7 or hr > 21:
+            return "Outside working hours", 200
+        cutoff = (now - timedelta(hours=2)).timestamp()
+        reps = list(get_db().find({"timestamp": {"$gte": cutoff}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
+        if reps:
+            return "Reports on track", 200
+        last = list(get_db().find({"text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
+        last_time = "Koi report nahi"
+        if last:
+            last_time = datetime.fromtimestamp(last[0]["timestamp"] + IST).strftime("%H:%M")
+        msg = "⚠️ Report Missing Alert\n\nPichhle 2 ghante se koi MNP report nahi aayi!\n\n"
+        msg += f"Last report: {last_time}\nAbhi: {now.strftime('%H:%M')}\n\n"
+        msg += "Check karo - SMS system ya network issue?"
+        bot.send_message(GROUP_CHAT_ID, msg)
+        return "Alert sent", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/debug-ftd', methods=['GET'])
+def debug_ftd():
+    try:
+        now = datetime.now()
+        today = now.date()
+        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
+        out = [f"Reports found: {len(reps)}", ""]
+        for r in reps[-2:]:
+            out.append(f"Time: {r.get('date_str', '?')}")
+            out.append(f"Text: {r.get('text', '')[:300]}")
+            parsed = r.get('parsed') or {}
+            out.append(f"Distributors: {list(parsed.get('distributors', {}).keys())}")
+            out.append(f"Total: {parsed.get('total')}")
+            out.append("---")
+        return "<pre>" + "\n".join(out) + "</pre>", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+@app.route('/cleanup-bad', methods=['GET'])
+def cleanup_bad():
+    try:
+        db = get_db()
+        all_reps = list(db.find({}))
+        deleted = 0
+        for r in all_reps:
+            text = r.get("text", "")
+            if "FTD" in text and "FTA MNP" not in text:
+                if not parse_mnp(text):
+                    db.delete_one({"_id": r["_id"]})
+                    deleted += 1
+        return f"Deleted {deleted} bad entries", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
+
+
+# ==================== SCHEDULED MESSAGES CRON (NEW) ====================
+@app.route('/run-scheduled', methods=['GET'])
+def run_scheduled_ep():
+    try:
+        _do_schedule_check()
+        return "OK", 200
+    except Exception as e:
+        return "Error: " + str(e), 500
 
 @bot.message_handler(func=lambda m: True)
 def handle(message):
@@ -965,8 +1560,8 @@ def handle(message):
             return
 
         # ===== MAIN GROUP + PRIVATE CHAT LOGIC =====
-        if message.chat.id == int(GROUP_CHAT_ID) and ("FTA MNP" in text or "FTD" in text):
-            save_mnp(text, msg_ts)
+          if message.chat.id == int(GROUP_CHAT_ID) and ("FTA MNP" in text or "FTD" in text):
+            save_mnp(text, msg_ts, chat_id=message.chat.id)
 
         if is_balance_report(text):
             p = save_bal(text, msg_ts)
@@ -1751,6 +2346,7 @@ def welcome_new_member(message):
             bot.send_message(message.chat.id, welcome_text)
     except Exception as e:
         print("Welcome error:", str(e))
+
 
 BTN_MAP = {
     "graph_bar": "graphs", "graph_pie": "graphs", "graph_line": "graphs",
