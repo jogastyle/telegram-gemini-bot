@@ -57,6 +57,11 @@ DEFAULT_MSISDN_MAP = {
 CHART_COLORS = ["#2196F3", "#F44336", "#4CAF50", "#FF9800", "#9C27B0", "#00BCD4"]
 CHART_EMOJIS = ["🔵", "🔴", "🟢", "🟠", "🟣", "🔷"]
 
+DIST_PRIORITY = {
+    "uday comm agr": (0, "🔵"),
+    "maa vaishno telecom": (1, "🔴"),
+}
+
 # ==================== TELEGRAM / GROQ / MONGO ====================
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
@@ -286,15 +291,26 @@ def _known_dist_names(days=90):
                 names.add(n)
     return names
 
+def sort_dists(names):
+    def _key(n):
+        norm = normalize_name(n)
+        if norm in DIST_PRIORITY:
+            return (DIST_PRIORITY[norm][0], norm)
+        return (2, norm)
+    return sorted(names, key=_key)
+
 def get_dist_emoji(name):
     norm = normalize_name(name)
+    if norm in DIST_PRIORITY:
+        return DIST_PRIORITY[norm][1]
     names = _dist_pattern_cache.get("names")
     if names is None:
         names = _known_dist_names()
         _dist_pattern_cache["names"] = names
-    sorted_norms = sorted({normalize_name(n) for n in names})
-    if norm in sorted_norms:
-        return CHART_EMOJIS[sorted_norms.index(norm) % len(CHART_EMOJIS)]
+    others = sorted({normalize_name(n) for n in names if normalize_name(n) not in DIST_PRIORITY})
+    extra_emojis = CHART_EMOJIS[2:]
+    if norm in others:
+        return extra_emojis[others.index(norm) % len(extra_emojis)]
     return "🔹"
 
 def get_display_name(norm):
@@ -467,7 +483,7 @@ def save_mnp(t, ts):
 
 # ==================== PART 1 END ====================
 # ============================================================
-# Part 2/10: Parsing Functions + daily_data
+# Part 2/10: Parsing Functions + cmp_text + daily_data
 # ============================================================
 
 # ==================== PARSING ====================
@@ -542,20 +558,25 @@ def cmp_text(r1, r2, l1="Pehle", l2="Ab"):
     p2 = r2.get("parsed") or parse_mnp(r2.get("text", ""))
     if not p1 or not p2:
         return "Reports parse nahi ho paayi."
-    lines = ["📊 MNP Comparison",
-             f"{l1}: {r1.get('date_str','')} (till {p1.get('report_time','?')})",
-             f"{l2}: {r2.get('date_str','')} (till {p2.get('report_time','?')})", ""]
-    all_names = sorted(set(p1["distributors"].keys()) | set(p2["distributors"].keys()))
+    all_names = sort_dists(set(p1["distributors"].keys()) | set(p2["distributors"].keys()))
+    a_tot = (p1["total"] or {}).get("total", 0)
+    b_tot = (p2["total"] or {}).get("total", 0)
+    tot_diff = b_tot - a_tot
+
+    lines = [
+        "📊 MNP Comparison",
+        "",
+        f"{l1}: {r1.get('date_str','')} (till {p1.get('report_time','?')})",
+        f"{l2}: {r2.get('date_str','')} (till {p2.get('report_time','?')})",
+        "",
+        "⚖️ Comparison:",
+    ]
     for d in all_names:
         a = p1["distributors"].get(d, {}).get("total", 0)
         b = p2["distributors"].get(d, {}).get("total", 0)
         diff = b - a
-        lines.append(f"{d}: {a} -> {b} ({'+' if diff>=0 else ''}{diff})")
-    a = (p1["total"] or {}).get("total", 0)
-    b = (p2["total"] or {}).get("total", 0)
-    diff = b - a
-    lines.append("")
-    lines.append(f"Total: {a} -> {b} ({'+' if diff>=0 else ''}{diff})")
+        lines.append(f"{get_dist_emoji(d)} {d}: {a} → {b} ({'+' if diff >= 0 else ''}{diff})")
+    lines.append(f"🎯 Total: {a_tot} → {b_tot} ({'+' if tot_diff >= 0 else ''}{tot_diff})")
     return "\n".join(lines)
 
 # ==================== DAILY DATA (DYNAMIC NAMES) ====================
@@ -631,13 +652,13 @@ def daily_data(days=7, mtd=False):
         "per_name": per_name,
         "total": total_series,
         "dist_totals": dist_totals,
-        "names": sorted(name_map.keys()),
+        "names": sort_dists(name_map.keys()),
         "display_names": name_map
     }
 
 # ==================== PART 2 END ====================
 # ============================================================
-# Part 3/10: MOM + Growth + Custom Range
+# Part 3/10: MOM + Growth + Custom Range (Clean Format)
 # ============================================================
 
 def mom_compare():
@@ -675,25 +696,24 @@ def mom_compare():
     last_names, last_total = get_period_data(last_start, last_end)
 
     lines = [f"📊 Month-over-Month ({today.day} din)", ""]
-    lines.append(f"📅 Is mahine ({cur_start.strftime('%d %b')} - {cur_end.strftime('%d %b')}):")
+    lines.append(f"Is mahine ({cur_start.strftime('%d %b')} - {cur_end.strftime('%d %b')}):")
     if cur_names:
-        for n in sorted(cur_names.keys()):
-            lines.append(f"• {n}: {cur_names[n]}")
+        for n in sort_dists(cur_names.keys()):
+            lines.append(f"{get_dist_emoji(n)} {n}: {cur_names[n]}")
     else:
         lines.append("  (koi data nahi)")
     lines.append(f"🎯 Total: {cur_total}")
     lines.append("")
-    lines.append(f"📅 Pichhle mahine ({last_start.strftime('%d %b')} - {last_end.strftime('%d %b')}):")
+    lines.append(f"Pichhle mahine ({last_start.strftime('%d %b')} - {last_end.strftime('%d %b')}):")
     if last_names:
-        for n in sorted(last_names.keys()):
-            lines.append(f"• {n}: {last_names[n]}")
+        for n in sort_dists(last_names.keys()):
+            lines.append(f"{get_dist_emoji(n)} {n}: {last_names[n]}")
     else:
         lines.append("  (koi data nahi)")
     lines.append(f"🎯 Total: {last_total}")
     lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-    lines.append("📊 Comparison (same naam wale):")
-    all_names = sorted(set(cur_names.keys()) | set(last_names.keys()))
+    lines.append("📊 Growth:")
+    all_names = sort_dists(set(cur_names.keys()) | set(last_names.keys()))
     matched_any = False
     for n in all_names:
         cv = cur_names.get(n, 0)
@@ -701,22 +721,25 @@ def mom_compare():
         if n in cur_names and n in last_names:
             matched_any = True
             diff = cv - lv
-            pct = int((cv - lv) / lv * 100) if lv else 0
+            pct = int(diff / lv * 100) if lv else 0
             arrow = "📈" if diff >= 0 else "📉"
-            lines.append(f"• {n}: {lv} → {cv} ({'+' if diff>=0 else ''}{diff}, {arrow}{pct}%)")
+            lines.append(f"{get_dist_emoji(n)} {n}: {'+' if pct >= 0 else ''}{pct}% ({'+' if diff >= 0 else ''}{diff}) {arrow}")
         elif n in cur_names:
-            lines.append(f"• {n}: ⚠️ Pichhle mahine ka data available nahi hai. Is mahine: {cv}")
+            lines.append(f"{get_dist_emoji(n)} {n}: Naya (pichhle mahine data nahi)")
         else:
-            lines.append(f"• {n}: ⚠️ Is mahine ka data available nahi hai. Pichhle mahine: {lv}")
+            lines.append(f"{get_dist_emoji(n)} {n}: Is mahine data nahi")
+
     if last_total > 0 and matched_any:
-        g = int((cur_total - last_total) / last_total * 100)
-        arrow = "📈" if g >= 0 else "📉"
+        tot_diff = cur_total - last_total
+        g = int(tot_diff / last_total * 100)
+        arrow = "📈" if tot_diff >= 0 else "📉"
         lines.append("")
-        lines.append(f"🎯 Total Growth: {'+' if g>=0 else ''}{g}% {arrow}")
+        lines.append(f"{arrow} Total Growth: {'+' if g >= 0 else ''}{g}% ({'+' if tot_diff >= 0 else ''}{tot_diff})")
     elif last_total > 0:
         lines.append("")
         lines.append("⚠️ Total growth calculate nahi ho sakta (naam mismatch).")
     return "\n".join(lines)
+
 
 def custom_range(sd, ed):
     try:
@@ -743,16 +766,22 @@ def custom_range(sd, ed):
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
         total += (p.get("total") or {}).get("total", 0)
-    lines = ["📅 Custom Report",
-             f"{sd.strftime('%d %b %Y')} → {ed.strftime('%d %b %Y')}",
-             "",
-             f"📆 Din: {dd}"]
-    if per_name:
-        for n in sorted(per_name.keys()):
-            lines.append(f"• {n}: {per_name[n]}")
+    lines = [
+        f"📅 Custom Report ({sd.strftime('%d %b')} - {ed.strftime('%d %b %Y')})",
+        "",
+        f"Abhi tak ({dd} din):",
+    ]
+    for n in sort_dists(per_name.keys()):
+        lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append(f"🎯 Total: {total}")
-    lines.append(f"📊 Avg/din: {int(total/dd) if dd else 0}")
+    lines.append("")
+    lines.append("📊 Daily Avg:")
+    for n in sort_dists(per_name.keys()):
+        avg = int(per_name[n] / dd) if dd else 0
+        lines.append(f"{get_dist_emoji(n)} {n}: {avg}/din")
+    lines.append(f"🎯 Total Avg: {int(total / dd) if dd else 0}/din")
     return "\n".join(lines)
+
 
 def growth(period="week"):
     now = now_ist()
@@ -786,6 +815,8 @@ def growth(period="week"):
         cur_names, cur_total = sp(ts, now.timestamp())
         last_names, last_total = sp(ls, lae_ts)
         label = "Week"
+        cur_lbl = f"Is week ({dd} din)"
+        last_lbl = f"Pichhle week (same {dd} din)"
     elif period == "month":
         tms = today.replace(day=1)
         lms = tms.replace(year=tms.year - 1, month=12) if tms.month == 1 else tms.replace(month=tms.month - 1)
@@ -797,36 +828,55 @@ def growth(period="week"):
         cur_names, cur_total = sp(ts, now.timestamp())
         last_names, last_total = sp(ls, lae_ts)
         label = "Month"
+        cur_lbl = f"Is mahine ({today.day} din)"
+        last_lbl = f"Pichhle mahine (same {today.day} din)"
     else:
         return "❌ Period samjha nahi."
 
-    lines = [f"📊 Growth Rate ({label})", ""]
-    lines.append(f"This {label.lower()}: {cur_total}")
-    lines.append(f"Last {label.lower()}: {last_total}")
+    lines = [f"📊 Growth Rate ({label})", "", f"{cur_lbl}:"]
+    if cur_names:
+        for n in sort_dists(cur_names.keys()):
+            lines.append(f"{get_dist_emoji(n)} {n}: {cur_names[n]}")
+    else:
+        lines.append("  (koi data nahi)")
+    lines.append(f"🎯 Total: {cur_total}")
     lines.append("")
-    all_names = sorted(set(cur_names.keys()) | set(last_names.keys()))
+    lines.append(f"{last_lbl}:")
+    if last_names:
+        for n in sort_dists(last_names.keys()):
+            lines.append(f"{get_dist_emoji(n)} {n}: {last_names[n]}")
+    else:
+        lines.append("  (koi data nahi)")
+    lines.append(f"🎯 Total: {last_total}")
+    lines.append("")
+    lines.append("📊 Growth:")
+    all_names = sort_dists(set(cur_names.keys()) | set(last_names.keys()))
     matched = False
     for n in all_names:
         cv = cur_names.get(n, 0)
         lv = last_names.get(n, 0)
         if n in cur_names and n in last_names:
             matched = True
-            g = int((cv - lv) / lv * 100) if lv else 0
-            arrow = "📈" if g >= 0 else "📉"
-            lines.append(f"• {n}: {lv} → {cv} ({'+' if g>=0 else ''}{g}% {arrow})")
+            diff = cv - lv
+            g = int(diff / lv * 100) if lv else 0
+            arrow = "📈" if diff >= 0 else "📉"
+            lines.append(f"{get_dist_emoji(n)} {n}: {'+' if g >= 0 else ''}{g}% ({'+' if diff >= 0 else ''}{diff}) {arrow}")
         elif n in cur_names:
-            lines.append(f"• {n}: ⚠️ Pichhle period ka data nahi hai. Ab: {cv}")
+            lines.append(f"{get_dist_emoji(n)} {n}: Pichhle period ka data nahi")
         else:
-            lines.append(f"• {n}: ⚠️ Is period ka data nahi hai. Pehle: {lv}")
+            lines.append(f"{get_dist_emoji(n)} {n}: Is period ka data nahi")
+
     if last_total > 0 and matched:
-        g = int((cur_total - last_total) / last_total * 100)
-        arrow = "📈" if g >= 0 else "📉"
+        tot_diff = cur_total - last_total
+        g = int(tot_diff / last_total * 100)
+        arrow = "📈" if tot_diff >= 0 else "📉"
         lines.append("")
-        lines.append(f"🎯 Total Growth: {'+' if g>=0 else ''}{g}% {arrow}")
+        lines.append(f"{arrow} Total Growth: {'+' if g >= 0 else ''}{g}% ({'+' if tot_diff >= 0 else ''}{tot_diff})")
     else:
         lines.append("")
         lines.append("⚠️ Total growth calculate nahi ho sakta (naam mismatch).")
     return "\n".join(lines)
+
 
 def parse_range(lo):
     m = re.search(r'(\d{1,2})\s*([a-z]+)\s*(?:se|to|-)\s*(\d{1,2})\s*([a-z]+)', lo)
@@ -850,7 +900,7 @@ def parse_range(lo):
 
 # ==================== PART 3 END ====================
 # ============================================================
-# Part 4/10: Weekly/Monthly Summary + Achievements
+# Part 4/10: Weekly/Monthly Summary + Achievements (Clean Format)
 # ============================================================
 
 def weekly_sum():
@@ -859,16 +909,25 @@ def weekly_sum():
     dnames = d["display_names"]
     grand = sum(dt.values())
     dts = {d["labels"][i]: d["total"][i] for i in range(len(d["labels"]))}
-    lines = ["📊 Weekly MNP Summary", "(Last 7 days)", "", "Distributor-wise:"]
+    nz = {k: v for k, v in dts.items() if v > 0}
+    dd = len(nz)
+
+    lines = ["📊 Weekly MNP Summary (Last 7 days)", "", f"Abhi tak ({dd} din):"]
     if dt:
-        for norm in sorted(dt.keys()):
+        for norm in sort_dists(dt.keys()):
             disp = dnames.get(norm, norm)
-            lines.append(f"• {disp}: {dt[norm]}")
+            lines.append(f"{get_dist_emoji(disp)} {disp}: {dt[norm]}")
     else:
         lines.append("  (koi data nahi)")
-    lines.append("")
-    lines.append(f"🎯 Total (sab milakar): {grand}")
-    nz = {k: v for k, v in dts.items() if v > 0}
+    lines.append(f"🎯 Total: {grand}")
+
+    if dt and dd:
+        lines.append("")
+        lines.append("📊 Daily Avg:")
+        for norm in sort_dists(dt.keys()):
+            disp = dnames.get(norm, norm)
+            lines.append(f"{get_dist_emoji(disp)} {disp}: {int(dt[norm] / dd)}/din")
+
     if nz:
         b = max(nz.items(), key=lambda x: x[1])
         w = min(nz.items(), key=lambda x: x[1])
@@ -876,6 +935,7 @@ def weekly_sum():
         lines.append(f"🏆 Best day: {b[0]} ({b[1]})")
         lines.append(f"📉 Lowest: {w[0]} ({w[1]})")
     return "\n".join(lines)
+
 
 def monthly_sum():
     today = today_ist()
@@ -902,15 +962,21 @@ def monthly_sum():
             day_total += v.get("total", 0)
         total += (p.get("total") or {}).get("total", 0)
         day_breakdown[k] = day_total
-    lines = [f"📅 Monthly Summary ({ms.strftime('%b %Y')})", "", "Distributor-wise:"]
+
+    lines = [f"📅 Monthly Summary ({ms.strftime('%b %Y')})", "", f"Abhi tak ({dd} din):"]
     if per_name:
-        for n in sorted(per_name.keys()):
-            lines.append(f"• {n}: {per_name[n]}")
+        for n in sort_dists(per_name.keys()):
+            lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     else:
         lines.append("  (koi data nahi)")
-    lines.append("")
-    lines.append(f"🎯 Total (sab milakar): {total}")
-    lines.append(f"📆 Din: {dd}")
+    lines.append(f"🎯 Total: {total}")
+
+    if per_name and dd:
+        lines.append("")
+        lines.append("📊 Daily Avg:")
+        for n in sort_dists(per_name.keys()):
+            lines.append(f"{get_dist_emoji(n)} {n}: {int(per_name[n] / dd)}/din")
+
     if day_breakdown:
         b = max(day_breakdown.items(), key=lambda x: x[1])
         w = min(day_breakdown.items(), key=lambda x: x[1])
@@ -918,6 +984,7 @@ def monthly_sum():
         lines.append(f"🏆 Best day: {b[0]} ({b[1]})")
         lines.append(f"📉 Lowest: {w[0]} ({w[1]})")
     return "\n".join(lines)
+
 
 def day_ach():
     today = today_ist()
@@ -929,22 +996,33 @@ def day_ach():
     if not p:
         return "❌ Report parse nahi ho paayi."
     names = p.get("distributors", {})
-    lines = ["📊 FTD Achievement", ""]
-    lines.append(f"Latest: {reps[0].get('date_str', '')}")
-    lines.append("")
-    for n in sorted(names.keys()):
-        v = names[n].get("total", 0)
-        tgt = get_target(n, "day")
-        if tgt:
-            pct = int(v / tgt * 100)
-            diff = v - tgt
-            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
-            lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark}")
-        else:
-            lines.append(f"{get_dist_emoji(n)} {n}: {v}")
-    lines.append("")
+    sorted_n = sort_dists(names.keys())
+    rtime = p.get("report_time") or ts_to_ist(reps[0]["timestamp"]).strftime("%H:%M")
+
+    lines = ["📊 FTD Achievement", "", f"Abhi tak ({rtime}):"]
+    for n in sorted_n:
+        lines.append(f"{get_dist_emoji(n)} {n}: {names[n].get('total', 0)}")
     lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)}")
+
+    tgts = {n: get_target(n, "day") for n in sorted_n}
+    if any(tgts.values()):
+        lines.append("")
+        lines.append("🎯 Day Target:")
+        for n in sorted_n:
+            if tgts[n]:
+                lines.append(f"{get_dist_emoji(n)} {n}: {tgts[n]}")
+        lines.append("")
+        lines.append("⚖️ Target vs Achievement:")
+        for n in sorted_n:
+            v = names[n].get("total", 0)
+            tgt = tgts[n]
+            if tgt:
+                pct = int(v / tgt * 100)
+                diff = v - tgt
+                mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+                lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark}")
     return "\n".join(lines)
+
 
 def week_ach():
     today = today_ist()
@@ -965,21 +1043,39 @@ def week_ach():
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
         total += (p.get("total") or {}).get("total", 0)
+
+    sorted_n = sort_dists(per_name.keys())
     lines = ["📊 Weekly Achievement", "", f"Abhi tak ({dd} din):"]
-    for n in sorted(per_name.keys()):
-        v = per_name[n]
-        tgt = get_target(n, "week")
-        avg = int(v / dd) if dd else 0
-        if tgt:
-            pct = int(v / tgt * 100)
-            diff = v - tgt
-            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
-            lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark} | avg {avg}/din")
-        else:
-            lines.append(f"{get_dist_emoji(n)} {n}: {v} | avg {avg}/din")
-    lines.append("")
+    for n in sorted_n:
+        lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append(f"🎯 Total: {total}")
+
+    if sorted_n:
+        lines.append("")
+        lines.append("📊 Daily Avg:")
+        for n in sorted_n:
+            avg = int(per_name[n] / dd) if dd else 0
+            lines.append(f"{get_dist_emoji(n)} {n}: {avg}/din")
+
+    tgts = {n: get_target(n, "week") for n in sorted_n}
+    if any(tgts.values()):
+        lines.append("")
+        lines.append("🎯 Week Target:")
+        for n in sorted_n:
+            if tgts[n]:
+                lines.append(f"{get_dist_emoji(n)} {n}: {tgts[n]}")
+        lines.append("")
+        lines.append("⚖️ Target vs Achievement:")
+        for n in sorted_n:
+            v = per_name[n]
+            tgt = tgts[n]
+            if tgt:
+                pct = int(v / tgt * 100)
+                diff = v - tgt
+                mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+                lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark}")
     return "\n".join(lines)
+
 
 def month_ach():
     today = today_ist()
@@ -1000,31 +1096,49 @@ def month_ach():
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
         total += (p.get("total") or {}).get("total", 0)
+
+    sorted_n = sort_dists(per_name.keys())
     lines = [f"📅 MTD Achievement ({ms.strftime('%b %Y')})", "", f"Abhi tak ({dd} din):"]
-    all_achieved = True
-    for n in sorted(per_name.keys()):
-        v = per_name[n]
-        tgt = get_target(n, "month")
-        avg = int(v / dd) if dd else 0
-        if tgt:
-            pct = int(v / tgt * 100)
-            diff = v - tgt
-            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
-            if diff < 0:
-                all_achieved = False
-            lines.append(f"• {n}: {v}/{tgt} ({pct}%) — {mark} | avg {avg}/din")
-        else:
-            all_achieved = False
-            lines.append(f"• {n}: {v} | avg {avg}/din | (target not set)")
-    lines.append("")
+    for n in sorted_n:
+        lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append(f"🎯 Total: {total}")
-    if per_name and all_achieved:
+
+    if sorted_n:
+        lines.append("")
+        lines.append("📊 Daily Avg:")
+        for n in sorted_n:
+            avg = int(per_name[n] / dd) if dd else 0
+            lines.append(f"{get_dist_emoji(n)} {n}: {avg}/din")
+
+    tgts = {n: get_target(n, "month") for n in sorted_n}
+    all_achieved = bool(sorted_n) and all(tgts[n] and per_name[n] >= tgts[n] for n in sorted_n)
+    if any(tgts.values()):
+        lines.append("")
+        lines.append("🎯 Month Target:")
+        for n in sorted_n:
+            if tgts[n]:
+                lines.append(f"{get_dist_emoji(n)} {n}: {tgts[n]}")
+        lines.append("")
+        lines.append("⚖️ Target vs Achievement:")
+        for n in sorted_n:
+            v = per_name[n]
+            tgt = tgts[n]
+            if tgt:
+                pct = int(v / tgt * 100)
+                diff = v - tgt
+                mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+                lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark}")
+            else:
+                lines.append(f"{get_dist_emoji(n)} {n}: {v} (target not set)")
+
+    if all_achieved:
         lines.append("")
         lines.append("🎉 Sab targets pura ho gaye — koi gap nahi!")
-    if per_name:
+    if sorted_n:
         lines.append("")
         lines.append("⚠️ Ye ach 59109 k aadhar par hai — kripya ise final achievement na maane. Final achievement Akash Sir se lein!!")
     return "\n".join(lines)
+
 
 def gap_daily_calc():
     today = today_ist()
@@ -1044,7 +1158,7 @@ def gap_daily_calc():
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
 
-    names_with_tgt = [(n, get_target(n, "month")) for n in sorted(per_name.keys())]
+    names_with_tgt = [(n, get_target(n, "month")) for n in sort_dists(per_name.keys())]
     names_with_tgt = [(n, t) for n, t in names_with_tgt if t]
     if not names_with_tgt:
         return "❌ Koi month target set nahi hai.\n\nSet karne ke liye:\n`se month tgt 1000`"
@@ -1053,7 +1167,7 @@ def gap_daily_calc():
     days_in_month = (next_month - ms).days
     remaining_days = days_in_month - today.day
 
-    lines = ["🎯 Daily Required as per Gap", f"📅 {ms.strftime('%b %Y')}", ""]
+    lines = [f"🎯 Daily Required as per Gap ({ms.strftime('%b %Y')})", ""]
     lines.append("⚖️ Target vs Achievement:")
     total_gap = 0
     for n, tgt in names_with_tgt:
@@ -1061,12 +1175,14 @@ def gap_daily_calc():
         gap = max(0, tgt - v)
         total_gap += gap
         pct = int(v / tgt * 100) if tgt else 0
-        gap_mark = f"gap {gap} ❌" if gap > 0 else "✅ achieved"
+        gap_mark = f"❌ gap {gap}" if gap > 0 else "✅ achieved"
         lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {gap_mark}")
+
     if total_gap == 0:
         lines.append("")
         lines.append("🎉 Sab targets already achieved — koi gap nahi!")
         return "\n".join(lines)
+
     lines.append("")
     if remaining_days > 0:
         end_date = next_month - timedelta(days=1)
@@ -1074,7 +1190,6 @@ def gap_daily_calc():
         lines.append(f"📅 Bache Hue Din: {remaining_days} ({start_remain.strftime('%d %b')} - {end_date.strftime('%d %b')})")
         lines.append("")
         lines.append("📈 Daily Required (gap pura karne ke liye):")
-        lines.append("")
         total_req = 0
         for n, tgt in names_with_tgt:
             v = per_name.get(n, 0)
@@ -1085,15 +1200,15 @@ def gap_daily_calc():
             req_str = f"{req:.0f}" if req == int(req) else f"{req:.1f}"
             avg = int(v / dd) if dd else 0
             extra = req - avg
-            lines.append(f"{get_dist_emoji(n)} {n}:")
-            lines.append(f"   {gap} ÷ {remaining_days} = ~{req_str}/din")
-            lines.append(f"   Current: {avg}/din")
+            lines.append("")
+            lines.append(f"{get_dist_emoji(n)} {n}: ~{req_str}/din")
+            lines.append(f"   Current: {avg}/din | Gap: {gap}")
             if extra > 0:
                 extra_str = f"{extra:.0f}" if extra == int(extra) else f"{extra:.1f}"
-                lines.append(f"   → +{extra_str}/din extra push chahiye")
-            lines.append("")
+                lines.append(f"   Extra push: +{extra_str}/din")
             total_req += req
         total_req_str = f"{total_req:.0f}" if total_req == int(total_req) else f"{total_req:.1f}"
+        lines.append("")
         lines.append(f"🎯 Total Required: ~{total_req_str}/din")
     else:
         lines.append("📅 Aaj Month ka Last Day Hai")
@@ -1123,6 +1238,7 @@ def _match_dist_in_daily(dist, d):
             return cand
     return None
 
+
 def cust_rep(dist, days=7):
     d = daily_data(days)
     matched = _match_dist_in_daily(dist, d)
@@ -1134,15 +1250,19 @@ def cust_rep(dist, days=7):
     dd = len([v for v in vals if v > 0])
     av = int(tot / dd) if dd else 0
     bi = vals.index(max(vals)) if vals else 0
-    lines = [f"📊 {disp} - Last {days} Days", "",
-             f"Total: {tot}",
-             f"Daily avg: {av}/din",
-             f"Best day: {d['labels'][bi]} ({max(vals)})",
-             "",
-             "Daily breakdown:"]
+    lines = [
+        f"📊 {get_dist_emoji(disp)} {disp} (Last {days} Days)",
+        "",
+        f"🎯 Total: {tot}",
+        f"📊 Daily Avg: {av}/din",
+        f"🏆 Best day: {d['labels'][bi]} ({max(vals)})",
+        "",
+        "📅 Daily Breakdown:",
+    ]
     for i, l in enumerate(d["labels"]):
         lines.append(f"• {l}: {vals[i]}")
     return "\n".join(lines)
+
 
 def dist_cmp(days=7, today_only=False):
     if today_only:
@@ -1154,25 +1274,36 @@ def dist_cmp(days=7, today_only=False):
     if grand == 0:
         return "❌ Koi data nahi."
     dnames = d["display_names"]
-    hdr = "⚖️ Distributor Comparison (AAJ)" if today_only else f"⚖️ Distributor Comparison (last {days} days)"
-    lines = [hdr, ""]
+    sorted_norms = sort_dists(d["dist_totals"].keys())
+    hdr = "⚖️ Distributor Comparison (AAJ)" if today_only else f"⚖️ Distributor Comparison (Last {days} days)"
+    lines = [hdr, "", "Total & Share:"]
     winner = None
     win_val = -1
-    for norm in sorted(d["dist_totals"].keys()):
+    for norm in sorted_norms:
         disp = dnames.get(norm, norm)
         v = d["dist_totals"][norm]
         pct = int(v / grand * 100) if grand else 0
-        vals = d["per_name"].get(norm, [0])
-        av = int(v / days) if days else 0
-        bi = vals.index(max(vals)) if vals else 0
-        lines.append(f"• {disp}: {v} ({pct}%)")
-        lines.append(f"   Avg: {av}/din | Best: {d['labels'][bi]} ({max(vals)})")
+        lines.append(f"{get_dist_emoji(disp)} {disp}: {v} ({pct}%)")
         if v > win_val:
             win_val = v
             winner = disp
+    lines.append(f"🎯 Total: {grand}")
+
+    if not today_only:
+        lines.append("")
+        lines.append("📊 Daily Avg & Best:")
+        for norm in sorted_norms:
+            disp = dnames.get(norm, norm)
+            v = d["dist_totals"][norm]
+            vals = d["per_name"].get(norm, [0])
+            av = int(v / days) if days else 0
+            bi = vals.index(max(vals)) if vals else 0
+            lines.append(f"{get_dist_emoji(disp)} {disp}: {av}/din | Best: {d['labels'][bi]} ({max(vals)})")
+
     lines.append("")
     lines.append(f"🏆 Winner: {winner}")
     return "\n".join(lines)
+
 
 def bal_alert(p, th=3):
     if not p:
@@ -1197,6 +1328,7 @@ def bal_alert(p, th=3):
     lines.append(f"⚠️ Aapka balance {th} din se kam hai - aaj hi billing karayen!")
     return "\n".join(lines)
 
+
 def stock_chk(th=3):
     lt = list(get_db().find({"type": "balance"}).sort("timestamp", -1).limit(1))
     if not lt:
@@ -1211,8 +1343,9 @@ def stock_chk(th=3):
     lines = ["✅ Sab distributors ka stock theek hai", ""]
     for it in p.get("items", []):
         n = msisdn_map.get(it["msisdn"], it["msisdn"])
-        lines.append(f"🔹 {n}: {it['stock_days']} din")
+        lines.append(f"{get_dist_emoji(n)} {n}: {it['stock_days']} din")
     return "\n".join(lines)
+
 
 def find_rep(dt, h, mi):
     try:
@@ -1223,6 +1356,7 @@ def find_rep(dt, h, mi):
         return min(reps, key=lambda r: abs(r["timestamp"] - ut)) if reps else None
     except Exception:
         return None
+
 
 def perf_alert(h=None, mi=None):
     today = today_ist()
@@ -1237,53 +1371,57 @@ def perf_alert(h=None, mi=None):
         if not reps:
             return "⚠️ Aaj koi MNP report nahi aayi."
         r = reps[0]
-        lbl = "latest"
+        lbl = (r.get("parsed") or {}).get("report_time") or ts_to_ist(r["timestamp"]).strftime("%H:%M")
     p = r.get("parsed") or parse_mnp(r.get("text", ""))
     if not p:
         return "❌ Report parse nahi ho paayi."
     names = p.get("distributors", {})
     if not names:
         return "❌ Koi distributor data nahi mila."
+
+    sorted_n = sort_dists(names.keys())
     tds = today_str()
     yds = yest_str()
     alerts = []
+    achieved = []
     extras = []
-    for n in sorted(names.keys()):
+
+    for n in sorted_n:
         v = names[n].get("total", 0)
         tgt = get_target(n, "day")
         if not tgt:
             continue
         key = "last_fail_" + sanitize_key(n)
+        pct = int(v / tgt * 100)
         if v < tgt:
             gap = tgt - v
-            pct = int(v / tgt * 100)
-            alerts.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) - gap {gap}")
+            alerts.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — ❌ gap {gap}")
             if get_settings().get(key) == yds:
-                extras.append(f"❗ {get_dist_emoji(n)} {n} - aap aaj bhi target pura nahi kar paye!")
+                extras.append(f"❗ {get_dist_emoji(n)} {n} — aap aaj bhi target pura nahi kar paye!")
             upd_setting(key, tds)
         else:
+            achieved.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — ✅ +{v - tgt}")
             upd_setting(key, "")
+
     if alerts:
-        msg = f"⚠️ Low Performance Alert ({lbl})\n\n" + "\n".join(alerts)
+        lines = [f"⚠️ Low Performance Alert ({lbl})", ""]
+        lines.extend(alerts)
+        if achieved:
+            lines.append("")
+            lines.append("✅ Target Achieved:")
+            lines.extend(achieved)
         if extras:
-            msg += "\n\n" + "\n".join(extras)
-        for n in sorted(names.keys()):
-            v = names[n].get("total", 0)
-            tgt = get_target(n, "day")
-            if tgt and v >= tgt:
-                msg += f"\n✅ {get_dist_emoji(n)} {n} ne target pura kar liya!"
-        return msg
+            lines.append("")
+            lines.extend(extras)
+        return "\n".join(lines)
+
     lines = [f"✅ Sab targets pura ho gaye ({lbl})", ""]
-    for n in sorted(names.keys()):
-        v = names[n].get("total", 0)
-        tgt = get_target(n, "day")
-        if tgt:
-            lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt}")
+    lines.extend(achieved)
     return "\n".join(lines)
 
 # ==================== PART 5 END ====================
 # ============================================================
-# Part 6/10: Projections + Charts
+# Part 6/10: Projections + Charts (Clean Format)
 # ============================================================
 
 def projection(period="day"):
@@ -1300,30 +1438,34 @@ def projection(period="day"):
         if not p:
             return "❌ Report parse nahi ho paayi."
         names = p.get("distributors", {})
+        sorted_n = sort_dists(names.keys())
         ch = last.hour + last.minute / 60
         sh = max(first.hour + first.minute / 60, ws)
         el = max(0.5, ch - sh)
         rem = max(0, we - ch)
-        if rem <= 0:
-            lines = ["📈 FTD Projection (Aaj ka final - working hours khatam)", ""]
-            for n in sorted(names.keys()):
-                lines.append(f"{get_dist_emoji(n)} {n}: {names[n].get('total', 0)}")
-            lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)}")
-            return "\n".join(lines)
-        lines = ["📈 FTD Projection", "",
-                 f"Abhi tak ({last.strftime('%H:%M')}):"]
-        for n in sorted(names.keys()):
-            v = names[n].get("total", 0)
-            exp = int(v / el * (el + rem))
-            lines.append(f"{get_dist_emoji(n)} {n}: {v} → ~{exp}")
         tot_v = (p.get("total") or {}).get("total", 0)
-        lines.append(f"🎯 Total: {tot_v} → ~{int(tot_v / el * (el + rem))}")
+
+        if rem <= 0:
+            lines = ["📈 FTD Projection (Final - working hours khatam)", ""]
+            for n in sorted_n:
+                lines.append(f"{get_dist_emoji(n)} {n}: {names[n].get('total', 0)}")
+            lines.append(f"🎯 Total: {tot_v}")
+            return "\n".join(lines)
+
+        lines = ["📈 FTD Projection", "", f"Abhi tak ({last.strftime('%H:%M')}):"]
+        for n in sorted_n:
+            lines.append(f"{get_dist_emoji(n)} {n}: {names[n].get('total', 0)}")
+        lines.append(f"🎯 Total: {tot_v}")
         lines.append("")
         lines.append(f"Expected ({int(we)}:00 tak):")
-        for n in sorted(names.keys()):
+        exp_total = 0
+        for n in sorted_n:
             v = names[n].get("total", 0)
             exp = int(v / el * (el + rem))
+            exp_total += exp
             lines.append(f"{get_dist_emoji(n)} {n}: ~{exp}")
+        tot_exp = int(tot_v / el * (el + rem)) if tot_v else exp_total
+        lines.append(f"🎯 Total: ~{tot_exp}")
         return "\n".join(lines)
     return "❌ Period samjha nahi."
 
@@ -1346,24 +1488,45 @@ def proj_week():
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
     rd = 7 - today.weekday() - 1
+    sorted_n = sort_dists(per_name.keys())
+
     lines = ["📊 Weekly Projection", "", f"Abhi tak ({dd} din):"]
-    for n in sorted(per_name.keys()):
+    for n in sorted_n:
         lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append(f"🎯 Total: {sum(per_name.values())}")
+
     lines.append("")
-    lines.append("📊 Daily Avg + Expected:")
-    for n in sorted(per_name.keys()):
-        v = per_name[n]
-        avg = int(v / dd) if dd else 0
-        exp = int(v + avg * rd)
-        tgt = get_target(n, "week")
-        if tgt:
-            pct = int(exp / tgt * 100) if tgt else 0
-            diff = exp - tgt
-            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
-            lines.append(f"• {n}: avg {avg}/din → ~{exp} | target {tgt} ({pct}%) {mark}")
-        else:
-            lines.append(f"• {n}: avg {avg}/din → ~{exp}")
+    lines.append("📊 Daily Avg:")
+    avgs = {}
+    for n in sorted_n:
+        avgs[n] = int(per_name[n] / dd) if dd else 0
+        lines.append(f"{get_dist_emoji(n)} {n}: {avgs[n]}/din")
+
+    lines.append("")
+    lines.append(f"📈 Expected ({rd} din baaki):")
+    exps = {}
+    for n in sorted_n:
+        exps[n] = int(per_name[n] + avgs[n] * rd)
+        lines.append(f"{get_dist_emoji(n)} {n}: ~{exps[n]}")
+    lines.append(f"🎯 Total: ~{sum(exps.values())}")
+
+    tgts = {n: get_target(n, "week") for n in sorted_n}
+    if any(tgts.values()):
+        lines.append("")
+        lines.append("🎯 Week Target:")
+        for n in sorted_n:
+            if tgts[n]:
+                lines.append(f"{get_dist_emoji(n)} {n}: {tgts[n]}")
+        lines.append("")
+        lines.append("⚖️ Target vs Projection:")
+        for n in sorted_n:
+            tgt = tgts[n]
+            if tgt:
+                exp = exps[n]
+                pct = int(exp / tgt * 100)
+                diff = exp - tgt
+                mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+                lines.append(f"{get_dist_emoji(n)} {n}: {exp}/{tgt} ({pct}%) — {mark}")
     return "\n".join(lines)
 
 
@@ -1387,24 +1550,45 @@ def proj_month():
     nm = today.replace(year=today.year + 1, month=1, day=1) if today.month == 12 else today.replace(month=today.month + 1, day=1)
     dim = (nm - ms).days
     rd = dim - today.day
+    sorted_n = sort_dists(per_name.keys())
+
     lines = [f"📅 MTD Projection ({ms.strftime('%b %Y')})", "", f"Abhi tak ({dd} din):"]
-    for n in sorted(per_name.keys()):
+    for n in sorted_n:
         lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append(f"🎯 Total: {sum(per_name.values())}")
+
+    lines.append("")
+    lines.append("📊 Daily Avg:")
+    avgs = {}
+    for n in sorted_n:
+        avgs[n] = int(per_name[n] / dd) if dd else 0
+        lines.append(f"{get_dist_emoji(n)} {n}: {avgs[n]}/din")
+
     lines.append("")
     lines.append(f"📈 Expected ({rd} din baaki):")
-    for n in sorted(per_name.keys()):
-        v = per_name[n]
-        avg = int(v / dd) if dd else 0
-        exp = int(v + avg * rd)
-        tgt = get_target(n, "month")
-        if tgt:
-            pct = int(exp / tgt * 100) if tgt else 0
-            diff = exp - tgt
-            mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
-            lines.append(f"• {n}: avg {avg}/din → ~{exp} | target {tgt} ({pct}%) {mark}")
-        else:
-            lines.append(f"• {n}: avg {avg}/din → ~{exp}")
+    exps = {}
+    for n in sorted_n:
+        exps[n] = int(per_name[n] + avgs[n] * rd)
+        lines.append(f"{get_dist_emoji(n)} {n}: ~{exps[n]}")
+    lines.append(f"🎯 Total: ~{sum(exps.values())}")
+
+    tgts = {n: get_target(n, "month") for n in sorted_n}
+    if any(tgts.values()):
+        lines.append("")
+        lines.append("🎯 Month Target:")
+        for n in sorted_n:
+            if tgts[n]:
+                lines.append(f"{get_dist_emoji(n)} {n}: {tgts[n]}")
+        lines.append("")
+        lines.append("⚖️ Target vs Projection:")
+        for n in sorted_n:
+            tgt = tgts[n]
+            if tgt:
+                exp = exps[n]
+                pct = int(exp / tgt * 100)
+                diff = exp - tgt
+                mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
+                lines.append(f"{get_dist_emoji(n)} {n}: {exp}/{tgt} ({pct}%) — {mark}")
     return "\n".join(lines)
 
 
@@ -1434,21 +1618,39 @@ def proj_till(dy, mon_num):
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
     if dd == 0:
         return "❌ Koi data nahi hai."
+
+    sorted_n = sort_dists(per_name.keys())
     target_str = target_date.strftime("%d %b")
-    lines = [f"📈 Projection till {target_str}", "", f"Aaj tak ({dd} din):"]
-    for n in sorted(per_name.keys()):
+    lines = [f"📈 Projection till {target_str}", "", f"Abhi tak ({dd} din):"]
+    for n in sorted_n:
         lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
+    lines.append(f"🎯 Total: {sum(per_name.values())}")
+
+    lines.append("")
+    lines.append("📊 Daily Avg:")
+    avgs = {}
+    for n in sorted_n:
+        avgs[n] = int(per_name[n] / dd) if dd else 0
+        lines.append(f"{get_dist_emoji(n)} {n}: {avgs[n]}/din")
+
     lines.append("")
     lines.append(f"📈 Expected till {target_str} ({days_until} din baaki):")
-    for n in sorted(per_name.keys()):
-        v = per_name[n]
-        avg = int(v / dd) if dd else 0
-        exp = int(v + avg * days_until)
-        lines.append(f"• {n}: ~{exp}")
+    exps = {}
+    for n in sorted_n:
+        exps[n] = int(per_name[n] + avgs[n] * days_until)
+        lines.append(f"{get_dist_emoji(n)} {n}: ~{exps[n]}")
+    lines.append(f"🎯 Total: ~{sum(exps.values())}")
     return "\n".join(lines)
 
 
 # ==================== CHARTS ====================
+
+def _dist_chart_color(norm, idx=0):
+    if norm in DIST_PRIORITY:
+        return CHART_COLORS[DIST_PRIORITY[norm][0]]
+    extra = CHART_COLORS[2:]
+    return extra[idx % len(extra)]
+
 
 def qc(config, w=800, h=400):
     e = urllib.parse.quote(json.dumps(config))
@@ -1465,7 +1667,7 @@ def bar_chart(days=7, mtd=False):
         datasets.append({
             "label": disp[:20] + "..." if len(disp) > 20 else disp,
             "data": d["per_name"][norm],
-            "backgroundColor": CHART_COLORS[i % len(CHART_COLORS)]
+            "backgroundColor": _dist_chart_color(norm, i)
         })
     datasets.append({
         "label": "Total",
@@ -1488,13 +1690,14 @@ def line_chart(days=7, mtd=False):
     datasets = []
     for i, norm in enumerate(d["names"]):
         disp = dnames.get(norm, norm)
+        col = _dist_chart_color(norm, i)
         datasets.append({
             "label": disp[:20] + "..." if len(disp) > 20 else disp,
             "data": d["per_name"][norm],
-            "borderColor": CHART_COLORS[i % len(CHART_COLORS)],
+            "borderColor": col,
             "fill": False, "tension": 0.3,
             "datalabels": {"display": True, "align": "top", "anchor": "end", "offset": 4,
-                           "color": CHART_COLORS[i % len(CHART_COLORS)],
+                           "color": col,
                            "font": {"size": 9, "weight": "bold"},
                            "formatter": "function(v){return v>0?v:'';}"}
         })
@@ -1520,7 +1723,7 @@ def dist_chart(dist, ctype="bar", days=7, mtd=False):
         return None
     disp = d["display_names"].get(matched, matched)
     vals = d["per_name"][matched]
-    color = CHART_COLORS[d["names"].index(matched) % len(CHART_COLORS)]
+    color = _dist_chart_color(matched, d["names"].index(matched))
     title_txt = f"{disp} - MTD" if mtd else f"{disp} - Last {days} Days"
     if len(title_txt) > 60:
         title_txt = title_txt[:57] + "..."
@@ -1726,15 +1929,17 @@ def noon_check():
     try:
         utc0 = day_start_ts(today_ist())
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
-        msg = "☀️ 12 PM Reminder\n\nAbhi aadha din baaki hai — speed badaiye!!\nAaj ka target miss nahi karna hai.\n\n"
+        lines = ["☀️ 12 PM Reminder", "", "Abhi aadha din baaki hai — speed badaiye!!", "Aaj ka target miss nahi karna hai."]
         if reps:
             p = reps[0].get("parsed") or parse_mnp(reps[0].get("text", ""))
             if p:
-                for n in sorted(p.get("distributors", {}).keys()):
+                lines.append("")
+                for n in sort_dists(p.get("distributors", {}).keys()):
                     v = p["distributors"][n].get("total", 0)
                     tgt = get_target(n, "day")
-                    msg += f"• {n}: {v}/{tgt}\n"
-        bot.send_message(get_main_group_id(), msg)
+                    lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt}" if tgt else f"{get_dist_emoji(n)} {n}: {v}")
+                lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)}")
+        bot.send_message(get_main_group_id(), "\n".join(lines))
         return "Sent", 200
     except Exception as e:
         return "Error: " + str(e), 500
@@ -1744,15 +1949,17 @@ def peak_alert():
     try:
         utc0 = day_start_ts(today_ist())
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
-        msg = "⚡ 4 PM Peak Hours Alert\n\nPuri speed up guys...\n\n"
+        lines = ["⚡ 4 PM Peak Hours Alert", "", "Puri speed up guys..."]
         if reps:
             p = reps[0].get("parsed") or parse_mnp(reps[0].get("text", ""))
             if p:
-                for n in sorted(p.get("distributors", {}).keys()):
+                lines.append("")
+                for n in sort_dists(p.get("distributors", {}).keys()):
                     v = p["distributors"][n].get("total", 0)
                     tgt = get_target(n, "day")
-                    msg += f"• {n}: {v}/{tgt}\n"
-        bot.send_message(get_main_group_id(), msg)
+                    lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt}" if tgt else f"{get_dist_emoji(n)} {n}: {v}")
+                lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)}")
+        bot.send_message(get_main_group_id(), "\n".join(lines))
         return "Sent", 200
     except Exception as e:
         return "Error: " + str(e), 500
@@ -1766,15 +1973,18 @@ def night_summary():
             bot.send_message(get_main_group_id(), "🌙 Aaj koi report nahi aayi.")
             return "No report", 200
         p = reps[0].get("parsed") or parse_mnp(reps[0].get("text", ""))
+        dists = p.get("distributors", {})
+        sorted_n = sort_dists(dists.keys())
         lines = ["🌙 Aaj ka Final Summary", ""]
-        for n in sorted(p.get("distributors", {}).keys()):
-            v = p["distributors"][n].get("total", 0)
+        for n in sorted_n:
+            v = dists[n].get("total", 0)
             tgt = get_target(n, "day")
             if tgt:
-                mark = "✅" if v >= tgt else f"❌ gap {tgt - v}"
-                lines.append(f"• {n}: {v}/{tgt} {mark}")
+                pct = int(v / tgt * 100)
+                mark = f"✅ +{v - tgt}" if v >= tgt else f"❌ gap {tgt - v}"
+                lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark}")
             else:
-                lines.append(f"• {n}: {v}")
+                lines.append(f"{get_dist_emoji(n)} {n}: {v}")
         lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)}")
         bot.send_message(get_main_group_id(), "\n".join(lines))
         return "Sent", 200
@@ -2397,8 +2607,8 @@ def format_target_status():
     lines = ["🎯 Current Targets", ""]
     for period, plabel in [("day", "📆 Daily"), ("week", "📊 Weekly"), ("month", "📅 Monthly")]:
         lines.append(plabel + ":")
-        seen_display = set()
-        for k, v in sorted(s.items()):
+        items = {}
+        for k, v in s.items():
             prefix = f"target_{period}_"
             if k.startswith(prefix) and v:
                 name_key = k[len(prefix):]
@@ -2411,10 +2621,13 @@ def format_target_status():
                     display = "Uday Comm Agr"
                 if not display and name_key == "mv":
                     display = "Maa Vaishno Telecom"
-                if display and normalize_name(display) not in seen_display:
-                    seen_display.add(normalize_name(display))
-                    lines.append(f"  • {display}: {v}")
-        if not seen_display:
+                if display and normalize_name(display) not in items:
+                    items[normalize_name(display)] = (display, v)
+        if items:
+            for norm in sort_dists(items.keys()):
+                display, v = items[norm]
+                lines.append(f"{get_dist_emoji(display)} {display}: {v}")
+        else:
             lines.append("  (koi target set nahi)")
         lines.append("")
     return "\n".join(lines)
@@ -2895,7 +3108,7 @@ def best_worst(days=30):
     best = max(nz, key=lambda x: x[1])
     worst = min(nz, key=lambda x: x[1])
     return "\n".join([
-        f"🏆 Best/Worst Day (last {days} days)",
+        f"🏆 Best/Worst Day (Last {days} Days)",
         "",
         f"🥇 Best day: {best[0]} — {best[1]} MNP",
         f"📉 Worst day: {worst[0]} — {worst[1]} MNP",
@@ -2952,7 +3165,8 @@ def peak_hour_for_date(target_date):
 
     if partner_hr:
         lines.append("\n👥 Partner-wise:")
-        for norm, hrs in sorted(partner_hr.items()):
+        for norm in sort_dists(partner_hr.keys()):
+            hrs = partner_hr[norm]
             display = get_display_name(norm)
             p_ranked = sorted(hrs.items(), key=lambda x: -x[1])
             if p_ranked:
@@ -3032,7 +3246,8 @@ def peak_hours(days=7):
 
     # Partner-wise Top 2
     lines.append("\n👥 Partner-wise:")
-    for norm, hrs in sorted(partner_hr.items()):
+    for norm in sort_dists(partner_hr.keys()):
+        hrs = partner_hr[norm]
         display = get_display_name(norm)
         p_days = partner_hr_days.get(norm, {})
         p_combined = sorted([(h, int(tot / p_days.get(h, 1))) for h, tot in hrs.items()], key=lambda x: -x[1])
@@ -3262,7 +3477,7 @@ def cb(call):
             if not check_perm("graphs", adm):
                 bot.send_message(cid, "❌ Currently disabled hai.")
                 return
-            names = sorted(_known_dist_names())
+            names = sort_dists(_known_dist_names())
             if not names:
                 bot.send_message(cid, "❌ Koi distributor data nahi mila.")
                 return
@@ -3270,7 +3485,7 @@ def cb(call):
             for n in names[:8]:
                 sn = short_name(n)
                 label = n[:20] + "..." if len(n) > 20 else n
-                kb.add(InlineKeyboardButton(f"📊 {label}", callback_data=f"dchart:{sn}:bar"))
+                kb.add(InlineKeyboardButton(f"{get_dist_emoji(n)} {label}", callback_data=f"dchart:{sn}:bar"))
             kb.add(InlineKeyboardButton("🔙 Back to Menu", callback_data="menu_main"))
             try:
                 bot.edit_message_text("📊 Distributor Charts\n\nKaunsa distributor?", cid, mid, reply_markup=kb)
