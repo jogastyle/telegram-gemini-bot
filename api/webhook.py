@@ -3373,20 +3373,62 @@ def set_target(name, v, period="day"):
 
 
 # ==================== BOT START ====================
+# ==================== WEBHOOK ROUTES (Vercel) ====================
 
+@app.route('/webhook', methods=['POST'])
+def webhook():
+    """Telegram webhook handler."""
+    try:
+        update = telebot.types.Update.de_json(request.get_data().decode('utf-8'))
+        bot.process_new_updates([update])
+        return "OK", 200
+    except Exception as e:
+        print(f"Webhook error: {e}")
+        return "Error", 500
+
+
+@app.route('/set-webhook', methods=['GET'])
+def set_webhook_route():
+    """Ek baar call karo: https://<vercel-url>/set-webhook"""
+    try:
+        host = request.headers.get('Host', '')
+        if not host:
+            return "No host header", 400
+        scheme = "https"
+        webhook_url = f"{scheme}://{host}/webhook"
+        bot.remove_webhook()
+        time.sleep(1)
+        bot.set_webhook(url=webhook_url, drop_pending_updates=False)
+        return f"✅ Webhook set: {webhook_url}", 200
+    except Exception as e:
+        return f"❌ Error: {e}", 500
+
+
+@app.route('/webhook-info', methods=['GET'])
+def webhook_info():
+    """Debug: current webhook status."""
+    try:
+        info = bot.get_webhook_info()
+        return f"URL: {info.url}\nPending: {info.pending_update_count}\nLast error: {info.last_error_message or 'None'}", 200
+    except Exception as e:
+        return f"Error: {e}", 500
+
+
+@app.route('/delete-webhook', methods=['GET'])
+def delete_webhook_route():
+    try:
+        bot.remove_webhook()
+        return "✅ Webhook removed", 200
+    except Exception as e:
+        return f"❌ Error: {e}", 500
+        
 if __name__ == "__main__":
-    # Sanity check
-    print("[BOT START] DTR Mainpuri Bot initializing...")
+    # Local testing ke liye polling (Vercel pe ye nahi chalega)
+    print("[BOT START] Local polling mode...")
     try:
         _migrate_settings()
-        print("[BOT START] Migration OK")
     except Exception as e:
         print(f"[BOT START] Migration warning: {e}")
-    print("[BOT START] Report groups:", get_report_groups())
-    print("[BOT START] Main group:", get_main_group_id())
-    print("[BOT START] New group (inactive):", get_new_group_id())
-    print("[BOT START] MSISDN map:", list(get_msisdn_map().keys()))
-    print("[BOT START] Starting polling...")
     bot.infinity_polling(timeout=60, long_polling_timeout=60)
 
 # ==================== PART 10 END ====================
