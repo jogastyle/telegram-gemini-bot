@@ -3424,8 +3424,6 @@ def delete_webhook_route():
 
 # ==================== PART 10 END ====================
 
-# ==================== VERCEL WEBHOOK ROUTES ====================
-
 @app.route('/init', methods=['GET'])
 def init_route():
     try:
@@ -3434,39 +3432,5 @@ def init_route():
     except Exception as e:
         return f"❌ Error: {e}", 500
 
-@app.route('/set-webhook', methods=['GET'])
-def set_webhook_route():
-    try:
-        host = request.headers.get('Host', '')
-        if not host:
-            return "No host header", 400
-        webhook_url = f"https://{host}/webhook"
-        bot.remove_webhook()
-        time.sleep(1)
-        bot.set_webhook(url=webhook_url, drop_pending_updates=False)
-        return f"✅ Webhook set: {webhook_url}", 200
-    except Exception as e:
-        return f"❌ Error: {e}", 500
-
-@app.route('/webhook', methods=['POST'])
-def webhook():
-    try:
-        update = telebot.types.Update.de_json(request.get_data().decode('utf-8'))
-        bot.process_new_updates([update])
-        return "OK", 200
-    except Exception as e:
-        print(f"Webhook error: {e}")
-        return "Error", 500
-
-@app.route('/webhook-info', methods=['GET'])
-def webhook_info():
-    try:
-        info = bot.get_webhook_info()
-        return f"URL: {info.url}\nPending: {info.pending_update_count}\nLast error: {info.last_error_message or 'None'}", 200
-    except Exception as e:
-        return f"Error: {e}", 500
-
-# Vercel Serverless Entry Point (ye sabse neeche rahega)
-handler = app
 # Vercel Serverless Entry Point
 handler = app
