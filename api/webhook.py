@@ -1,13 +1,14 @@
 # ============================================================
 # DTR MAINPURI BOT — src_api_webhook.py
-# Part 1/10: Imports, Config, Migration, Helper Functions
+# Part 1/10: Imports, Config, IST Helpers, Migration, Helpers
 # ============================================================
 
 import os, re, time, json, telebot, urllib.parse, calendar, random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from groq import Groq
 from pymongo import MongoClient
 from flask import Flask, request
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 # ==================== ENV & CONSTANTS ====================
 
@@ -17,6 +18,7 @@ MONGO_URL = os.environ.get("MONGO_URL")
 
 BOT_USERNAME = "@DTR_Mainpuri_Bot"
 IST = 5 * 3600 + 30 * 60
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 ADMIN_USERNAMES = ["AkashV47"]
 ADMIN_USER_IDS = [6426621377]  # Apna Telegram user ID yahan daal sakte ho (optional, reliability ke liye)
@@ -69,6 +71,32 @@ def get_db():
 
 app = Flask(__name__)
 
+# ==================== IST TIME HELPERS (VERCEL SAFE) ====================
+
+def now_ist():
+    return datetime.now(IST_TZ)
+
+def today_ist():
+    return now_ist().date()
+
+def ts_to_ist(ts):
+    return datetime.fromtimestamp(ts, tz=IST_TZ)
+
+def day_start_ts(d):
+    return datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=IST_TZ).timestamp()
+
+def day_end_ts(d):
+    return datetime(d.year, d.month, d.day, 23, 59, 59, 999999, tzinfo=IST_TZ).timestamp()
+
+def ts_str(ts):
+    return ts_to_ist(ts).strftime("%Y-%m-%d %H:%M")
+
+def today_str():
+    return now_ist().strftime("%Y-%m-%d")
+
+def yest_str():
+    return (now_ist() - timedelta(days=1)).strftime("%Y-%m-%d")
+
 # ==================== SETTINGS HELPERS ====================
 
 def get_settings():
@@ -82,7 +110,7 @@ def get_sr_groups():
     groups = s.get("sr_groups")
     if groups is None:
         upd_setting("sr_groups", DEFAULT_SR_GROUPS)
-        return DEFAULT_SR_GROUPS
+        return list(DEFAULT_SR_GROUPS)
     return groups
 
 def add_sr_group(gid):
@@ -114,15 +142,6 @@ def send_to_sr_groups(msg):
         except Exception as e:
             print(f"SR send error to {gid}: {e}")
 
-def ts_str(ts):
-    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts + IST))
-
-def today_str():
-    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + IST))
-
-def yest_str():
-    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + IST - 86400))
-
 def get_wh():
     s = get_settings()
     return s.get("wh_start", 7.0), s.get("wh_end", 19.0)
@@ -152,7 +171,7 @@ def check_perm(key, adm):
         return True
     return PERMS[key][0] if adm else PERMS[key][1]
 
-# ==================== GROUP HELPERS (NEW) ====================
+# ==================== GROUP HELPERS ====================
 
 def get_report_groups():
     s = get_settings()
@@ -195,7 +214,7 @@ def get_new_group_id():
     s = get_settings()
     return s.get("new_group_id") or DEFAULT_NEW_GROUP
 
-# ==================== MSISDN HELPERS (NEW) ====================
+# ==================== MSISDN HELPERS ====================
 
 def get_msisdn_map():
     s = get_settings()
@@ -219,7 +238,7 @@ def unset_msisdn(msisdn):
         return True
     return False
 
-# ==================== DISTRIBUTOR NAME HELPERS (NEW) ====================
+# ==================== DISTRIBUTOR NAME HELPERS ====================
 
 def normalize_name(n):
     if not n:
@@ -267,6 +286,28 @@ def _known_dist_names(days=90):
                 names.add(n)
     return names
 
+def get_dist_emoji(name):
+    norm = normalize_name(name)
+    names = _dist_pattern_cache.get("names")
+    if names is None:
+        names = _known_dist_names()
+        _dist_pattern_cache["names"] = names
+    sorted_norms = sorted({normalize_name(n) for n in names})
+    if norm in sorted_norms:
+        return CHART_EMOJIS[sorted_norms.index(norm) % len(CHART_EMOJIS)]
+    return "🔹"
+
+def get_display_name(norm):
+    norm_l = normalize_name(norm)
+    names = _dist_pattern_cache.get("names")
+    if names is None:
+        names = _known_dist_names()
+        _dist_pattern_cache["names"] = names
+    for n in names:
+        if normalize_name(n) == norm_l:
+            return n
+    return norm.title()
+
 def get_dist_short_map():
     names = _known_dist_names()
     short_to_full = {}
@@ -291,6 +332,10 @@ def resolve_dist_name(text_token):
     tok = normalize_name(text_token)
     if not tok:
         return None, "❌ Naam khali hai."
+    if tok == "uday":
+        return "Uday Comm Agr", None
+    if tok == "mv":
+        return "Maa Vaishno Telecom", None
     smap = get_dist_short_map()
     if tok in smap:
         return smap[tok], None
@@ -314,17 +359,18 @@ def get_dist_pattern():
     names.add("Uday Comm Agr")
     names.add("Maa Vaishno Telecom")
     smap = get_dist_short_map()
-    all_tokens = set(names) | set(smap.keys())
+    all_tokens = {normalize_name(n) for n in names} | {t.lower() for t in smap.keys()}
     all_tokens.add("uday")
     all_tokens.add("mv")
-    tokens_sorted = sorted(all_tokens, key=len, reverse=True)
-    escaped = [re.escape(t) for t in tokens_sorted if t]
-    pattern = r'\b(' + '|'.join(escaped) + r')\b'
+    tokens_sorted = sorted([t for t in all_tokens if t], key=len, reverse=True)
+    escaped = [re.escape(t) for t in tokens_sorted]
+    # Non-capturing group taaki parent regex ke group(2) shift na ho
+    pattern = r'\b(?:' + '|'.join(escaped) + r')\b'
     _dist_pattern_cache["pattern"] = pattern
     _dist_pattern_cache["names"] = names
     return pattern
 
-# ==================== NEW NAME DETECTION (NEW) ====================
+# ==================== NEW NAME DETECTION ====================
 
 def _seen_names_set():
     db = get_db()
@@ -333,15 +379,14 @@ def _seen_names_set():
         p = r.get("parsed") or parse_mnp(r.get("text", ""))
         if p:
             for n in p.get("distributors", {}).keys():
-                seen.add(n)
+                seen.add(normalize_name(n))
     return seen
 
 def detect_new_names(distributors_dict):
     if not distributors_dict:
         return []
     seen = _seen_names_set()
-    new_names = [n for n in distributors_dict.keys() if n not in seen]
-    return new_names
+    return [n for n in distributors_dict.keys() if normalize_name(n) not in seen]
 
 def notify_new_names(new_names):
     if not new_names:
@@ -406,14 +451,19 @@ def save_mnp(t, ts):
     p = parse_mnp(t)
     if not p:
         return
-    get_db().insert_one({"text": t, "timestamp": ts, "date_str": ts_str(ts), "parsed": p})
+    # Insert se PEHLE naye naam check karo warna DB me already mil jayenge
     try:
         new_names = detect_new_names(p.get("distributors", {}))
-        if new_names:
-            invalidate_dist_cache()
-            notify_new_names(new_names)
     except Exception as e:
         print(f"[NEWNAME DETECT ERR] {e}")
+        new_names = []
+    get_db().insert_one({"text": t, "timestamp": ts, "date_str": ts_str(ts), "parsed": p})
+    if new_names:
+        invalidate_dist_cache()
+        try:
+            notify_new_names(new_names)
+        except Exception as e:
+            print(f"[NEWNAME NOTIFY ERR] {e}")
 
 # ==================== PART 1 END ====================
 # ============================================================
@@ -427,7 +477,8 @@ TOT_P = re.compile(r'^Total\s*-\s*\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*/\s*\((
 TIME_P = re.compile(r'till\s+(\d{1,2})[:\.](\d{2})')
 BAL_P = re.compile(r'(\d{10})\s*/\s*(\d+)\s*/\s*(\d+)\s*/\s*([\d\.]+)')
 
-MON = {"jan":1,"feb":2,"mar":3,"apr":4,"may":5,"jun":6,"jul":7,"aug":8,"sep":9,"oct":10,"nov":11,"dec":12}
+MON = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+       "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 
 def parse_mnp(t):
     if not t or ("FTA MNP" not in t and "FTD" not in t):
@@ -469,9 +520,7 @@ def is_balance_report(t):
     return False
 
 def parse_bal(t):
-    if not t:
-        return None
-    if not is_balance_report(t):
+    if not t or not is_balance_report(t):
         return None
     items = [{"msisdn": m.group(1), "balance": int(m.group(2)),
               "sale_lakh": int(m.group(3)), "stock_days": float(m.group(4))}
@@ -512,34 +561,33 @@ def cmp_text(r1, r2, l1="Pehle", l2="Ab"):
 # ==================== DAILY DATA (DYNAMIC NAMES) ====================
 
 def daily_data(days=7, mtd=False):
-    now = datetime.now()
+    today = today_ist()
     if mtd:
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        days_count = now.day
+        start_d = today.replace(day=1)
+        days_count = today.day
     else:
-        start = now - timedelta(days=days-1)
+        start_d = today - timedelta(days=days - 1)
         days_count = days
-    utc0 = start.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() - IST
+    utc0 = day_start_ts(start_d)
     reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
-    
+
     last = {}
     for r in reps:
-        d = time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))
+        d = ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")
         last[d] = r
 
     labels = []
     dates = []
-    for i in range(days_count-1, -1, -1):
-        d = now - timedelta(days=i)
-        k = d.strftime("%Y-%m-%d")
+    for i in range(days_count - 1, -1, -1):
+        d = today - timedelta(days=i)
         labels.append(d.strftime("%d %b"))
-        dates.append(k)
+        dates.append(d.strftime("%Y-%m-%d"))
 
-    # Yahan normalize_name ka use kiya gaya hai taaki spaces/case se data miss na ho
     name_map = {}
     for k in dates:
         r = last.get(k)
-        if not r: continue
+        if not r:
+            continue
         p = r.get("parsed") or parse_mnp(r.get("text", ""))
         if p:
             for n in p.get("distributors", {}).keys():
@@ -553,15 +601,17 @@ def daily_data(days=7, mtd=False):
     for k in dates:
         r = last.get(k)
         if not r:
-            for norm in name_map: per_name[norm].append(0)
+            for norm in name_map:
+                per_name[norm].append(0)
             total_series.append(0)
             continue
         p = r.get("parsed") or parse_mnp(r.get("text", ""))
         if not p:
-            for norm in name_map: per_name[norm].append(0)
+            for norm in name_map:
+                per_name[norm].append(0)
             total_series.append(0)
             continue
-        
+
         day_data = {}
         for n, v in p.get("distributors", {}).items():
             norm = normalize_name(n)
@@ -570,8 +620,9 @@ def daily_data(days=7, mtd=False):
         for norm in name_map:
             v = day_data.get(norm, 0)
             per_name[norm].append(v)
-            if v: dist_totals[norm] = dist_totals.get(norm, 0) + v
-            
+            if v:
+                dist_totals[norm] = dist_totals.get(norm, 0) + v
+
         total_series.append((p.get("total") or {}).get("total", 0))
 
     return {
@@ -580,7 +631,7 @@ def daily_data(days=7, mtd=False):
         "per_name": per_name,
         "total": total_series,
         "dist_totals": dist_totals,
-        "names": list(name_map.keys()),
+        "names": sorted(name_map.keys()),
         "display_names": name_map
     }
 
@@ -590,8 +641,7 @@ def daily_data(days=7, mtd=False):
 # ============================================================
 
 def mom_compare():
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     cur_start = today.replace(day=1)
     cur_end = today
     if today.month == 1:
@@ -604,12 +654,12 @@ def mom_compare():
     last_end = datetime(lmy, lmm, last_day).date()
 
     def get_period_data(sd, ed):
-        us = datetime.combine(sd, datetime.min.time()).timestamp() - IST
-        ue = datetime.combine(ed, datetime.max.time()).timestamp() - IST
-        reps = list(get_db().find({"timestamp": {"$gte": us, "$lte": ue}, "text": {"$regex": "FTA MNP|FTD"}}))
+        us = day_start_ts(sd)
+        ue = day_end_ts(ed)
+        reps = list(get_db().find({"timestamp": {"$gte": us, "$lte": ue}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
         daily = {}
         for r in reps:
-            daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+            daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
         per_name = {}
         total = 0
         for r in daily.values():
@@ -668,12 +718,11 @@ def mom_compare():
         lines.append("⚠️ Total growth calculate nahi ho sakta (naam mismatch).")
     return "\n".join(lines)
 
-
 def custom_range(sd, ed):
     try:
-        s = datetime.combine(sd, datetime.min.time()).timestamp() - IST
-        e = datetime.combine(ed, datetime.max.time()).timestamp() - IST
-    except:
+        s = day_start_ts(sd)
+        e = day_end_ts(ed)
+    except Exception:
         return "❌ Date galat hai."
     if ed < sd:
         return "❌ End date start se pehle hai."
@@ -682,7 +731,7 @@ def custom_range(sd, ed):
         return f"❌ {sd.strftime('%d %b')} se {ed.strftime('%d %b')} tak koi report nahi."
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     total = 0
     dd = 0
@@ -694,7 +743,7 @@ def custom_range(sd, ed):
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
         total += (p.get("total") or {}).get("total", 0)
-    lines = [f"📅 Custom Report",
+    lines = ["📅 Custom Report",
              f"{sd.strftime('%d %b %Y')} → {ed.strftime('%d %b %Y')}",
              "",
              f"📆 Din: {dd}"]
@@ -705,16 +754,15 @@ def custom_range(sd, ed):
     lines.append(f"📊 Avg/din: {int(total/dd) if dd else 0}")
     return "\n".join(lines)
 
-
 def growth(period="week"):
-    now = datetime.now()
+    now = now_ist()
     today = now.date()
 
     def sp(a, b):
         reps = list(get_db().find({"timestamp": {"$gte": a, "$lte": b}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
         daily = {}
         for r in reps:
-            daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+            daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
         per_name = {}
         total = 0
         for r in daily.values():
@@ -730,21 +778,22 @@ def growth(period="week"):
         dsm = today.weekday()
         tm = today - timedelta(days=dsm)
         lm = tm - timedelta(days=7)
-        ts = datetime.combine(tm, datetime.min.time()).timestamp() - IST
-        ls = datetime.combine(lm, datetime.min.time()).timestamp() - IST
+        ts = day_start_ts(tm)
+        ls = day_start_ts(lm)
         dd = dsm + 1
-        lae = lm + timedelta(days=dd-1)
-        lae_ts = datetime.combine(lae, datetime.max.time()).timestamp() - IST
+        lae = lm + timedelta(days=dd - 1)
+        lae_ts = day_end_ts(lae)
         cur_names, cur_total = sp(ts, now.timestamp())
         last_names, last_total = sp(ls, lae_ts)
         label = "Week"
     elif period == "month":
         tms = today.replace(day=1)
-        lms = tms.replace(year=tms.year-1, month=12) if tms.month == 1 else tms.replace(month=tms.month-1)
-        ts = datetime.combine(tms, datetime.min.time()).timestamp() - IST
-        ls = datetime.combine(lms, datetime.min.time()).timestamp() - IST
-        lae = lms + timedelta(days=today.day-1)
-        lae_ts = datetime.combine(lae, datetime.max.time()).timestamp() - IST
+        lms = tms.replace(year=tms.year - 1, month=12) if tms.month == 1 else tms.replace(month=tms.month - 1)
+        ts = day_start_ts(tms)
+        ls = day_start_ts(lms)
+        lmd = calendar.monthrange(lms.year, lms.month)[1]
+        lae = lms + timedelta(days=min(today.day, lmd) - 1)
+        lae_ts = day_end_ts(lae)
         cur_names, cur_total = sp(ts, now.timestamp())
         last_names, last_total = sp(ls, lae_ts)
         label = "Month"
@@ -762,7 +811,6 @@ def growth(period="week"):
         lv = last_names.get(n, 0)
         if n in cur_names and n in last_names:
             matched = True
-            diff = cv - lv
             g = int((cv - lv) / lv * 100) if lv else 0
             arrow = "📈" if g >= 0 else "📉"
             lines.append(f"• {n}: {lv} → {cv} ({'+' if g>=0 else ''}{g}% {arrow})")
@@ -780,7 +828,6 @@ def growth(period="week"):
         lines.append("⚠️ Total growth calculate nahi ho sakta (naam mismatch).")
     return "\n".join(lines)
 
-
 def parse_range(lo):
     m = re.search(r'(\d{1,2})\s*([a-z]+)\s*(?:se|to|-)\s*(\d{1,2})\s*([a-z]+)', lo)
     if not m:
@@ -788,32 +835,35 @@ def parse_range(lo):
     d1, m1, d2, m2 = int(m.group(1)), m.group(2)[:3], int(m.group(3)), m.group(4)[:3]
     if m1 not in MON or m2 not in MON:
         return None, None
-    yr = datetime.now().year
+    today = today_ist()
+    yr = today.year
     try:
         sd = datetime(yr, MON[m1], d1).date()
         ed = datetime(yr, MON[m2], d2).date()
-        if ed > datetime.now().date():
+        if ed > today:
             yr -= 1
             sd = datetime(yr, MON[m1], d1).date()
             ed = datetime(yr, MON[m2], d2).date()
         return sd, ed
-    except:
+    except Exception:
         return None, None
 
 # ==================== PART 3 END ====================
 # ============================================================
-# Part 4/10: Weekly/Monthly Summary + Achievements (5 functions)
+# Part 4/10: Weekly/Monthly Summary + Achievements
 # ============================================================
 
 def weekly_sum():
     d = daily_data(7)
     dt = d["dist_totals"]
+    dnames = d["display_names"]
     grand = sum(dt.values())
     dts = {d["labels"][i]: d["total"][i] for i in range(len(d["labels"]))}
     lines = ["📊 Weekly MNP Summary", "(Last 7 days)", "", "Distributor-wise:"]
     if dt:
-        for n in sorted(dt.keys()):
-            lines.append(f"• {n}: {dt[n]}")
+        for norm in sorted(dt.keys()):
+            disp = dnames.get(norm, norm)
+            lines.append(f"• {disp}: {dt[norm]}")
     else:
         lines.append("  (koi data nahi)")
     lines.append("")
@@ -827,18 +877,16 @@ def weekly_sum():
         lines.append(f"📉 Lowest: {w[0]} ({w[1]})")
     return "\n".join(lines)
 
-
 def monthly_sum():
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     ms = today.replace(day=1)
-    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    um = day_start_ts(ms)
     reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
     if not reps:
         return "❌ Is mahine koi report nahi aayi."
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     total = 0
     dd = 0
@@ -871,11 +919,9 @@ def monthly_sum():
         lines.append(f"📉 Lowest: {w[0]} ({w[1]})")
     return "\n".join(lines)
 
-
 def day_ach():
-    now = datetime.now()
-    today = now.date()
-    utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+    today = today_ist()
+    utc0 = day_start_ts(today)
     reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
     if not reps:
         return "❌ Aaj koi report nahi aayi."
@@ -889,8 +935,8 @@ def day_ach():
     for n in sorted(names.keys()):
         v = names[n].get("total", 0)
         tgt = get_target(n, "day")
-                if tgt:
-            pct = int(v / tgt * 100) if tgt else 0
+        if tgt:
+            pct = int(v / tgt * 100)
             diff = v - tgt
             mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
             lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark}")
@@ -900,16 +946,14 @@ def day_ach():
     lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)}")
     return "\n".join(lines)
 
-
 def week_ach():
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     mon = today - timedelta(days=today.weekday())
-    um = datetime.combine(mon, datetime.min.time()).timestamp() - IST
+    um = day_start_ts(mon)
     reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     total = 0
     dd = 0
@@ -926,8 +970,8 @@ def week_ach():
         v = per_name[n]
         tgt = get_target(n, "week")
         avg = int(v / dd) if dd else 0
-                if tgt:
-            pct = int(v / tgt * 100) if tgt else 0
+        if tgt:
+            pct = int(v / tgt * 100)
             diff = v - tgt
             mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
             lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {mark} | avg {avg}/din")
@@ -937,16 +981,14 @@ def week_ach():
     lines.append(f"🎯 Total: {total}")
     return "\n".join(lines)
 
-
 def month_ach():
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     ms = today.replace(day=1)
-    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    um = day_start_ts(ms)
     reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     total = 0
     dd = 0
@@ -965,7 +1007,7 @@ def month_ach():
         tgt = get_target(n, "month")
         avg = int(v / dd) if dd else 0
         if tgt:
-            pct = int(v / tgt * 100) if tgt else 0
+            pct = int(v / tgt * 100)
             diff = v - tgt
             mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
             if diff < 0:
@@ -984,26 +1026,25 @@ def month_ach():
         lines.append("⚠️ Ye ach 59109 k aadhar par hai — kripya ise final achievement na maane. Final achievement Akash Sir se lein!!")
     return "\n".join(lines)
 
-
 def gap_daily_calc():
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     ms = today.replace(day=1)
-    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    um = day_start_ts(ms)
     reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     dd = 0
     for r in daily.values():
         p = r.get("parsed") or parse_mnp(r.get("text", ""))
-        if not p: continue
+        if not p:
+            continue
         dd += 1
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
 
-    names_with_tgt = [(n, get_target(n, "month")) for n in per_name.keys()]
+    names_with_tgt = [(n, get_target(n, "month")) for n in sorted(per_name.keys())]
     names_with_tgt = [(n, t) for n, t in names_with_tgt if t]
     if not names_with_tgt:
         return "❌ Koi month target set nahi hai.\n\nSet karne ke liye:\n`se month tgt 1000`"
@@ -1012,7 +1053,7 @@ def gap_daily_calc():
     days_in_month = (next_month - ms).days
     remaining_days = days_in_month - today.day
 
-    lines = [f"🎯 Daily Required as per Gap", f"📅 {ms.strftime('%b %Y')}", ""]
+    lines = ["🎯 Daily Required as per Gap", f"📅 {ms.strftime('%b %Y')}", ""]
     lines.append("⚖️ Target vs Achievement:")
     total_gap = 0
     for n, tgt in names_with_tgt:
@@ -1021,7 +1062,6 @@ def gap_daily_calc():
         total_gap += gap
         pct = int(v / tgt * 100) if tgt else 0
         gap_mark = f"gap {gap} ❌" if gap > 0 else "✅ achieved"
-        # Yahan Emoji add kiya gaya hai
         lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) — {gap_mark}")
     if total_gap == 0:
         lines.append("")
@@ -1045,7 +1085,6 @@ def gap_daily_calc():
             req_str = f"{req:.0f}" if req == int(req) else f"{req:.1f}"
             avg = int(v / dd) if dd else 0
             extra = req - avg
-            # Yahan Emoji add kiya gaya hai
             lines.append(f"{get_dist_emoji(n)} {n}:")
             lines.append(f"   {gap} ÷ {remaining_days} = ~{req_str}/din")
             lines.append(f"   Current: {avg}/din")
@@ -1064,34 +1103,38 @@ def gap_daily_calc():
             v = per_name.get(n, 0)
             gap = max(0, tgt - v)
             if gap > 0:
-                # Yahan Emoji add kiya gaya hai
                 lines.append(f"{get_dist_emoji(n)} {n}: {gap} aur chahiye")
     return "\n".join(lines)
+
 # ==================== PART 4 END ====================
 # ============================================================
 # Part 5/10: dist_cmp + cust_rep + bal_alert + stock_chk + perf_alert
 # ============================================================
 
+def _match_dist_in_daily(dist, d):
+    dl = normalize_name(dist)
+    for norm in d["names"]:
+        if norm == dl or norm.startswith(dl):
+            return norm
+    resolved, err = resolve_dist_name(dist)
+    if not err and resolved:
+        cand = normalize_name(resolved)
+        if cand in d["per_name"]:
+            return cand
+    return None
+
 def cust_rep(dist, days=7):
     d = daily_data(days)
-    dl = normalize_name(dist)
-    matched = None
-    for n in d["names"]:
-        if normalize_name(n) == dl or normalize_name(n).startswith(dl):
-            matched = n
-            break
-    if not matched:
-        smap = get_dist_short_map()
-        if dl in smap:
-            matched = smap[dl]
+    matched = _match_dist_in_daily(dist, d)
     if not matched:
         return f"❌ Distributor '{dist}' nahi pehchana."
-    vals = d["per_name"].get(matched, [0]*days)
+    disp = d["display_names"].get(matched, matched)
+    vals = d["per_name"].get(matched, [0] * days)
     tot = sum(vals)
     dd = len([v for v in vals if v > 0])
-    av = int(tot/dd) if dd else 0
+    av = int(tot / dd) if dd else 0
     bi = vals.index(max(vals)) if vals else 0
-    lines = [f"📊 {matched} - Last {days} Days", "",
+    lines = [f"📊 {disp} - Last {days} Days", "",
              f"Total: {tot}",
              f"Daily avg: {av}/din",
              f"Best day: {d['labels'][bi]} ({max(vals)})",
@@ -1100,7 +1143,6 @@ def cust_rep(dist, days=7):
     for i, l in enumerate(d["labels"]):
         lines.append(f"• {l}: {vals[i]}")
     return "\n".join(lines)
-
 
 def dist_cmp(days=7, today_only=False):
     if today_only:
@@ -1111,25 +1153,26 @@ def dist_cmp(days=7, today_only=False):
     grand = sum(d["dist_totals"].values())
     if grand == 0:
         return "❌ Koi data nahi."
+    dnames = d["display_names"]
     hdr = "⚖️ Distributor Comparison (AAJ)" if today_only else f"⚖️ Distributor Comparison (last {days} days)"
     lines = [hdr, ""]
     winner = None
     win_val = -1
-    for n in sorted(d["dist_totals"].keys()):
-        v = d["dist_totals"][n]
-        pct = int(v/grand*100) if grand else 0
-        vals = d["per_name"].get(n, [])
-        av = int(v/days) if days else 0
+    for norm in sorted(d["dist_totals"].keys()):
+        disp = dnames.get(norm, norm)
+        v = d["dist_totals"][norm]
+        pct = int(v / grand * 100) if grand else 0
+        vals = d["per_name"].get(norm, [0])
+        av = int(v / days) if days else 0
         bi = vals.index(max(vals)) if vals else 0
-        lines.append(f"• {n}: {v} ({pct}%)")
+        lines.append(f"• {disp}: {v} ({pct}%)")
         lines.append(f"   Avg: {av}/din | Best: {d['labels'][bi]} ({max(vals)})")
         if v > win_val:
             win_val = v
-            winner = n
+            winner = disp
     lines.append("")
     lines.append(f"🏆 Winner: {winner}")
     return "\n".join(lines)
-
 
 def bal_alert(p, th=3):
     if not p:
@@ -1154,7 +1197,6 @@ def bal_alert(p, th=3):
     lines.append(f"⚠️ Aapka balance {th} din se kam hai - aaj hi billing karayen!")
     return "\n".join(lines)
 
-
 def stock_chk(th=3):
     lt = list(get_db().find({"type": "balance"}).sort("timestamp", -1).limit(1))
     if not lt:
@@ -1172,28 +1214,25 @@ def stock_chk(th=3):
         lines.append(f"🔹 {n}: {it['stock_days']} din")
     return "\n".join(lines)
 
-
 def find_rep(dt, h, mi):
     try:
-        ist_ts = datetime.combine(dt, datetime.min.time().replace(hour=h, minute=mi)).timestamp()
-        ut = ist_ts - IST
-        s = datetime.combine(dt, datetime.min.time()).timestamp() - IST
+        ut = datetime(dt.year, dt.month, dt.day, h, mi, tzinfo=IST_TZ).timestamp()
+        s = day_start_ts(dt)
         e = s + 86400
         reps = list(get_db().find({"timestamp": {"$gte": s, "$lt": e}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
         return min(reps, key=lambda r: abs(r["timestamp"] - ut)) if reps else None
-    except:
+    except Exception:
         return None
 
-
 def perf_alert(h=None, mi=None):
-    now = datetime.now()
+    today = today_ist()
     if h is not None:
-        r = find_rep(now.date(), h, mi or 0)
+        r = find_rep(today, h, mi or 0)
         if not r:
             return f"❌ Aaj {h:02d}:{(mi or 0):02d} ke aas-paas koi MNP report nahi mili."
         lbl = f"till {h:02d}:{(mi or 0):02d}"
     else:
-        utc0 = datetime.combine(now.date(), datetime.min.time()).timestamp() - IST
+        utc0 = day_start_ts(today)
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
         if not reps:
             return "⚠️ Aaj koi MNP report nahi aayi."
@@ -1217,11 +1256,9 @@ def perf_alert(h=None, mi=None):
         key = "last_fail_" + sanitize_key(n)
         if v < tgt:
             gap = tgt - v
-            pct = int(v/tgt*100) if tgt else 0
-            # Yahan Emoji add kiya gaya hai
+            pct = int(v / tgt * 100)
             alerts.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt} ({pct}%) - gap {gap}")
             if get_settings().get(key) == yds:
-                # Yahan Emoji add kiya gaya hai
                 extras.append(f"❗ {get_dist_emoji(n)} {n} - aap aaj bhi target pura nahi kar paye!")
             upd_setting(key, tds)
         else:
@@ -1234,18 +1271,16 @@ def perf_alert(h=None, mi=None):
             v = names[n].get("total", 0)
             tgt = get_target(n, "day")
             if tgt and v >= tgt:
-                # Yahan Emoji add kiya gaya hai
                 msg += f"\n✅ {get_dist_emoji(n)} {n} ne target pura kar liya!"
         return msg
-    # Sab achieved
     lines = [f"✅ Sab targets pura ho gaye ({lbl})", ""]
     for n in sorted(names.keys()):
         v = names[n].get("total", 0)
         tgt = get_target(n, "day")
         if tgt:
-            # Yahan Emoji add kiya gaya hai
             lines.append(f"{get_dist_emoji(n)} {n}: {v}/{tgt}")
     return "\n".join(lines)
+
 # ==================== PART 5 END ====================
 # ============================================================
 # Part 6/10: Projections + Charts
@@ -1253,59 +1288,58 @@ def perf_alert(h=None, mi=None):
 
 def projection(period="day"):
     ws, we = get_wh()
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     if period == "day":
-        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        utc0 = day_start_ts(today)
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
         if not reps:
             return "⚠️ Aaj koi report nahi aayi."
-        first = datetime.fromtimestamp(reps[0]["timestamp"] + IST)
-        last = datetime.fromtimestamp(reps[-1]["timestamp"] + IST)
+        first = ts_to_ist(reps[0]["timestamp"])
+        last = ts_to_ist(reps[-1]["timestamp"])
         p = reps[-1].get("parsed") or parse_mnp(reps[-1].get("text", ""))
+        if not p:
+            return "❌ Report parse nahi ho paayi."
         names = p.get("distributors", {})
-        ch = last.hour + last.minute/60
-        sh = max(first.hour + first.minute/60, ws)
+        ch = last.hour + last.minute / 60
+        sh = max(first.hour + first.minute / 60, ws)
         el = max(0.5, ch - sh)
         rem = max(0, we - ch)
         if rem <= 0:
-            lines = [f"📈 FTD Projection (Aaj ka final - working hours khatam)", ""]
+            lines = ["📈 FTD Projection (Aaj ka final - working hours khatam)", ""]
             for n in sorted(names.keys()):
                 lines.append(f"{get_dist_emoji(n)} {n}: {names[n].get('total', 0)}")
             lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)}")
             return "\n".join(lines)
-        lines = [f"📈 FTD Projection", "",
+        lines = ["📈 FTD Projection", "",
                  f"Abhi tak ({last.strftime('%H:%M')}):"]
         for n in sorted(names.keys()):
             v = names[n].get("total", 0)
-            exp = int(v/el*(el+rem))
-            # Yahan Emoji add kiya gaya hai
+            exp = int(v / el * (el + rem))
             lines.append(f"{get_dist_emoji(n)} {n}: {v} → ~{exp}")
-        lines.append(f"🎯 Total: {(p.get('total') or {}).get('total', 0)} → ~{int((p.get('total') or {}).get('total', 0)/el*(el+rem))}")
+        tot_v = (p.get("total") or {}).get("total", 0)
+        lines.append(f"🎯 Total: {tot_v} → ~{int(tot_v / el * (el + rem))}")
         lines.append("")
         lines.append(f"Expected ({int(we)}:00 tak):")
         for n in sorted(names.keys()):
             v = names[n].get("total", 0)
-            exp = int(v/el*(el+rem))
-            # Yahan Emoji add kiya gaya hai
+            exp = int(v / el * (el + rem))
             lines.append(f"{get_dist_emoji(n)} {n}: ~{exp}")
         return "\n".join(lines)
     return "❌ Period samjha nahi."
 
 
 def proj_week():
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     mon = today - timedelta(days=today.weekday())
-    um = datetime.combine(mon, datetime.min.time()).timestamp() - IST
+    um = day_start_ts(mon)
     reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     dd = 0
     for r in daily.values():
-        p = parse_mnp(r.get("text", ""))
+        p = r.get("parsed") or parse_mnp(r.get("text", ""))
         if not p:
             continue
         dd += 1
@@ -1313,18 +1347,18 @@ def proj_week():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
     rd = 7 - today.weekday() - 1
     lines = ["📊 Weekly Projection", "", f"Abhi tak ({dd} din):"]
-        for n in sorted(per_name.keys()):
+    for n in sorted(per_name.keys()):
         lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append(f"🎯 Total: {sum(per_name.values())}")
     lines.append("")
     lines.append("📊 Daily Avg + Expected:")
     for n in sorted(per_name.keys()):
         v = per_name[n]
-        avg = int(v/dd) if dd else 0
+        avg = int(v / dd) if dd else 0
         exp = int(v + avg * rd)
         tgt = get_target(n, "week")
         if tgt:
-            pct = int(exp/tgt*100) if tgt else 0
+            pct = int(exp / tgt * 100) if tgt else 0
             diff = exp - tgt
             mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
             lines.append(f"• {n}: avg {avg}/din → ~{exp} | target {tgt} ({pct}%) {mark}")
@@ -1334,39 +1368,38 @@ def proj_week():
 
 
 def proj_month():
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     ms = today.replace(day=1)
-    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    um = day_start_ts(ms)
     reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     dd = 0
     for r in daily.values():
-        p = parse_mnp(r.get("text", ""))
+        p = r.get("parsed") or parse_mnp(r.get("text", ""))
         if not p:
             continue
         dd += 1
         for n, v in p.get("distributors", {}).items():
             per_name[n] = per_name.get(n, 0) + v.get("total", 0)
-    nm = today.replace(year=today.year+1, month=1, day=1) if today.month == 12 else today.replace(month=today.month+1, day=1)
+    nm = today.replace(year=today.year + 1, month=1, day=1) if today.month == 12 else today.replace(month=today.month + 1, day=1)
     dim = (nm - ms).days
     rd = dim - today.day
     lines = [f"📅 MTD Projection ({ms.strftime('%b %Y')})", "", f"Abhi tak ({dd} din):"]
-       for n in sorted(per_name.keys()):
+    for n in sorted(per_name.keys()):
         lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append(f"🎯 Total: {sum(per_name.values())}")
     lines.append("")
     lines.append(f"📈 Expected ({rd} din baaki):")
     for n in sorted(per_name.keys()):
         v = per_name[n]
-        avg = int(v/dd) if dd else 0
+        avg = int(v / dd) if dd else 0
         exp = int(v + avg * rd)
         tgt = get_target(n, "month")
         if tgt:
-            pct = int(exp/tgt*100) if tgt else 0
+            pct = int(exp / tgt * 100) if tgt else 0
             diff = exp - tgt
             mark = f"❌ gap {-diff}" if diff < 0 else f"✅ +{diff}"
             lines.append(f"• {n}: avg {avg}/din → ~{exp} | target {tgt} ({pct}%) {mark}")
@@ -1376,25 +1409,24 @@ def proj_month():
 
 
 def proj_till(dy, mon_num):
-    now = datetime.now()
-    today = now.date()
+    today = today_ist()
     try:
         target_date = datetime(today.year, mon_num, dy).date()
-    except:
+    except Exception:
         return "❌ Galat date."
     if target_date < today:
         return f"❌ {dy} {target_date.strftime('%b')} ki date nikal gayi."
     days_until = (target_date - today).days
     ms = today.replace(day=1)
-    um = datetime.combine(ms, datetime.min.time()).timestamp() - IST
+    um = day_start_ts(ms)
     reps = list(get_db().find({"timestamp": {"$gte": um}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
     daily = {}
     for r in reps:
-        daily[time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))] = r
+        daily[ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")] = r
     per_name = {}
     dd = 0
     for r in daily.values():
-        p = parse_mnp(r.get("text", ""))
+        p = r.get("parsed") or parse_mnp(r.get("text", ""))
         if not p:
             continue
         dd += 1
@@ -1404,13 +1436,13 @@ def proj_till(dy, mon_num):
         return "❌ Koi data nahi hai."
     target_str = target_date.strftime("%d %b")
     lines = [f"📈 Projection till {target_str}", "", f"Aaj tak ({dd} din):"]
-        for n in sorted(per_name.keys()):
+    for n in sorted(per_name.keys()):
         lines.append(f"{get_dist_emoji(n)} {n}: {per_name[n]}")
     lines.append("")
     lines.append(f"📈 Expected till {target_str} ({days_until} din baaki):")
     for n in sorted(per_name.keys()):
         v = per_name[n]
-        avg = int(v/dd) if dd else 0
+        avg = int(v / dd) if dd else 0
         exp = int(v + avg * days_until)
         lines.append(f"• {n}: ~{exp}")
     return "\n".join(lines)
@@ -1425,12 +1457,14 @@ def qc(config, w=800, h=400):
 
 def bar_chart(days=7, mtd=False):
     d = daily_data(days, mtd=mtd)
+    dnames = d["display_names"]
     title_txt = "Daily MNP - MTD" if mtd else f"Daily MNP - Last {days} Days"
     datasets = []
-    for i, n in enumerate(d["names"]):
+    for i, norm in enumerate(d["names"]):
+        disp = dnames.get(norm, norm)
         datasets.append({
-            "label": n[:20] + "..." if len(n) > 20 else n,
-            "data": d["per_name"][n],
+            "label": disp[:20] + "..." if len(disp) > 20 else disp,
+            "data": d["per_name"][norm],
             "backgroundColor": CHART_COLORS[i % len(CHART_COLORS)]
         })
     datasets.append({
@@ -1449,12 +1483,14 @@ def bar_chart(days=7, mtd=False):
 
 def line_chart(days=7, mtd=False):
     d = daily_data(days, mtd=mtd)
+    dnames = d["display_names"]
     title_txt = "MNP Trend - MTD" if mtd else f"MNP Trend - Last {days} Days"
     datasets = []
-    for i, n in enumerate(d["names"]):
+    for i, norm in enumerate(d["names"]):
+        disp = dnames.get(norm, norm)
         datasets.append({
-            "label": n[:20] + "..." if len(n) > 20 else n,
-            "data": d["per_name"][n],
+            "label": disp[:20] + "..." if len(disp) > 20 else disp,
+            "data": d["per_name"][norm],
             "borderColor": CHART_COLORS[i % len(CHART_COLORS)],
             "fill": False, "tension": 0.3,
             "datalabels": {"display": True, "align": "top", "anchor": "end", "offset": 4,
@@ -1479,26 +1515,18 @@ def line_chart(days=7, mtd=False):
 
 def dist_chart(dist, ctype="bar", days=7, mtd=False):
     d = daily_data(days, mtd=mtd)
-    dl = normalize_name(dist)
-    matched = None
-    for n in d["names"]:
-        if normalize_name(n) == dl or normalize_name(n).startswith(dl):
-            matched = n
-            break
-    if not matched:
-        smap = get_dist_short_map()
-        if dl in smap:
-            matched = smap[dl]
+    matched = _match_dist_in_daily(dist, d)
     if not matched:
         return None
+    disp = d["display_names"].get(matched, matched)
     vals = d["per_name"][matched]
     color = CHART_COLORS[d["names"].index(matched) % len(CHART_COLORS)]
-    title_txt = f"{matched} - MTD" if mtd else f"{matched} - Last {days} Days"
+    title_txt = f"{disp} - MTD" if mtd else f"{disp} - Last {days} Days"
     if len(title_txt) > 60:
         title_txt = title_txt[:57] + "..."
     if ctype == "bar":
         cfg = {"type": "bar", "data": {"labels": d["labels"], "datasets": [
-            {"label": matched[:20], "data": vals, "backgroundColor": color}]},
+            {"label": disp[:20], "data": vals, "backgroundColor": color}]},
                "options": {"title": {"display": True, "text": title_txt, "fontSize": 16},
                            "legend": {"display": False},
                            "plugins": {"datalabels": {"display": True, "color": "white", "anchor": "center", "align": "center",
@@ -1506,7 +1534,7 @@ def dist_chart(dist, ctype="bar", days=7, mtd=False):
                                                       "formatter": "function(v){return v>0?v:'';}"}}}}
     elif ctype == "line":
         cfg = {"type": "line", "data": {"labels": d["labels"], "datasets": [
-            {"label": matched[:20], "data": vals, "borderColor": color, "fill": False, "tension": 0.3, "borderWidth": 3,
+            {"label": disp[:20], "data": vals, "borderColor": color, "fill": False, "tension": 0.3, "borderWidth": 3,
              "datalabels": {"display": True, "align": "top", "anchor": "end", "offset": 6,
                             "color": color, "font": {"size": 11, "weight": "bold"},
                             "formatter": "function(v){return v>0?v:'';}"}}]},
@@ -1550,9 +1578,9 @@ def _send_to_target(text, target):
     return sent
 
 def _do_schedule_check():
-    now_ist = datetime.now() + timedelta(seconds=IST)
-    today = now_ist.strftime("%Y-%m-%d")
-    cur_h, cur_m = now_ist.hour, now_ist.minute
+    cur_ist = now_ist()
+    today = cur_ist.strftime("%Y-%m-%d")
+    cur_h, cur_m = cur_ist.hour, cur_ist.minute
 
     # ONCE
     for sch in get_db().find({
@@ -1659,8 +1687,9 @@ def daily_quote():
     try:
         bot.send_message(get_main_group_id(), "🌅 Good Morning Team")
         time.sleep(1)
-        today = datetime.now().strftime("%d %B %Y")
-        day_name = datetime.now().strftime("%A")
+        cur = now_ist()
+        today = cur.strftime("%d %B %Y")
+        day_name = cur.strftime("%A")
         theme = random.choice(MOTIVATION_THEMES)
         r = client.chat.completions.create(
             messages=[
@@ -1695,8 +1724,7 @@ def save_ep():
 @app.route('/noon-check', methods=['GET'])
 def noon_check():
     try:
-        today = datetime.now().date()
-        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        utc0 = day_start_ts(today_ist())
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
         msg = "☀️ 12 PM Reminder\n\nAbhi aadha din baaki hai — speed badaiye!!\nAaj ka target miss nahi karna hai.\n\n"
         if reps:
@@ -1714,8 +1742,7 @@ def noon_check():
 @app.route('/peak-alert', methods=['GET'])
 def peak_alert():
     try:
-        today = datetime.now().date()
-        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        utc0 = day_start_ts(today_ist())
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
         msg = "⚡ 4 PM Peak Hours Alert\n\nPuri speed up guys...\n\n"
         if reps:
@@ -1733,8 +1760,7 @@ def peak_alert():
 @app.route('/night-summary', methods=['GET'])
 def night_summary():
     try:
-        today = datetime.now().date()
-        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        utc0 = day_start_ts(today_ist())
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
         if not reps:
             bot.send_message(get_main_group_id(), "🌙 Aaj koi report nahi aayi.")
@@ -1745,7 +1771,7 @@ def night_summary():
             v = p["distributors"][n].get("total", 0)
             tgt = get_target(n, "day")
             if tgt:
-                mark = "✅" if v >= tgt else f"❌ gap {tgt-v}"
+                mark = "✅" if v >= tgt else f"❌ gap {tgt - v}"
                 lines.append(f"• {n}: {v}/{tgt} {mark}")
             else:
                 lines.append(f"• {n}: {v}")
@@ -1758,20 +1784,20 @@ def night_summary():
 @app.route('/report-missing', methods=['GET'])
 def report_missing():
     try:
-        now = datetime.now()
-        hr = now.hour
+        cur = now_ist()
+        hr = cur.hour
         if hr < 7 or hr > 21:
             return "Outside working hours", 200
-        cutoff = (now - timedelta(hours=2)).timestamp()
+        cutoff = time.time() - 7200
         reps = list(get_db().find({"timestamp": {"$gte": cutoff}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
         if reps:
             return "Reports on track", 200
         last = list(get_db().find({"text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", -1).limit(1))
         last_time = "Koi report nahi"
         if last:
-            last_time = datetime.fromtimestamp(last[0]["timestamp"] + IST).strftime("%H:%M")
+            last_time = ts_to_ist(last[0]["timestamp"]).strftime("%H:%M")
         msg = "⚠️ Report Missing Alert\n\nPichhle 2 ghante se koi MNP report nahi aayi!\n\n"
-        msg += f"Last report: {last_time}\nAbhi: {now.strftime('%H:%M')}\n\n"
+        msg += f"Last report: {last_time}\nAbhi: {cur.strftime('%H:%M')}\n\n"
         msg += "Check karo - SMS system ya network issue?"
         bot.send_message(get_main_group_id(), msg)
         return "Alert sent", 200
@@ -1781,15 +1807,13 @@ def report_missing():
 @app.route('/debug-ftd', methods=['GET'])
 def debug_ftd():
     try:
-        now = datetime.now()
-        today = now.date()
-        utc0 = datetime.combine(today, datetime.min.time()).timestamp() - IST
+        utc0 = day_start_ts(today_ist())
         reps = list(get_db().find({"timestamp": {"$gte": utc0}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
         out = [f"Reports found: {len(reps)}", ""]
         for r in reps[-2:]:
             out.append(f"Time: {r.get('date_str', '?')}")
             out.append(f"Text: {r.get('text', '')[:300]}")
-            parsed = r.get('parsed') or {}
+            parsed = r.get("parsed") or {}
             out.append(f"Distributors: {list(parsed.get('distributors', {}).keys())}")
             out.append(f"Total: {parsed.get('total')}")
             out.append("---")
@@ -1843,7 +1867,7 @@ def handle(message):
         if not is_sr_group:
             try:
                 add_known_user(uid, un, fname)
-            except:
+            except Exception:
                 pass
 
         # ===== SR GROUPS LOGIC =====
@@ -1869,7 +1893,7 @@ def handle(message):
 
                 if is_tag or is_reply_to_bot:
                     try:
-                        clean_text = text.replace(BOT_USERNAME, "").strip() or "Hi"
+                        clean_text = re.sub(re.escape(BOT_USERNAME), "", text, flags=re.I).strip() or "Hi"
                         r = client.chat.completions.create(
                             messages=[
                                 {"role": "system", "content": "You are a helpful Telegram assistant. Reply in same language (Hindi/Hinglish). 1-2 short lines."},
@@ -1910,7 +1934,7 @@ def handle(message):
             bot.reply_to(message, "🙏 Ye bot sirf DTR Mainpuri group ke liye hai.\n\nAap is group ke member nahi hain. Kripya group me contact karein.")
             return
 
-        ct = text.replace(BOT_USERNAME, "").strip() or "Hi"
+        ct = re.sub(re.escape(BOT_USERNAME), "", text, flags=re.I).strip() or "Hi"
         lo = ct.lower()
 
         # ===== SCHEDULE STATE MACHINE =====
@@ -1984,8 +2008,7 @@ def handle(message):
 
                 if step == "date":
                     t = lo.strip()
-                    now_ist = datetime.now() + timedelta(seconds=IST)
-                    today_d = now_ist.date()
+                    today_d = today_ist()
                     if t in ("today", "aaj"):
                         d = today_d
                     elif t in ("tomorrow", "kal"):
@@ -2011,11 +2034,11 @@ def handle(message):
                         return
                     data["repeat"] = t
 
-                    now_ist = datetime.now() + timedelta(seconds=IST)
+                    cur_ist = now_ist()
                     try:
                         sch_dt = datetime.strptime(data["date"], "%Y-%m-%d").replace(
-                            hour=data["hour"], minute=data["minute"])
-                        if t == "once" and sch_dt < now_ist - timedelta(minutes=1):
+                            hour=data["hour"], minute=data["minute"], tzinfo=IST_TZ)
+                        if t == "once" and sch_dt < cur_ist - timedelta(minutes=1):
                             bot.reply_to(message,
                                 f"❌ Ye time ({data['hour']:02d}:{data['minute']:02d} {data['date']}) nikal gaya hai. Naya time/date choose karo.")
                             set_sch_state(uid, {"flow": "schedule", "step": "time", "data": data})
@@ -2203,7 +2226,7 @@ def handle(message):
                 return
             try:
                 bot.send_message(get_main_group_id(), "✅ Test: main group reachable hai.")
-                bot.reply_to(message, f"✅ Success! Main group (`{get_main_group_id()}`) working hai.")
+                bot.reply_to(message, f"✅ Success! Main group (`{get_main_group_id()}`) working hai.", parse_mode="Markdown")
             except Exception as e:
                 bot.reply_to(message, f"❌ Fail: `{get_main_group_id()}`\nError: {str(e)[:200]}", parse_mode="Markdown")
             return
@@ -2308,14 +2331,15 @@ def handle(message):
                 if mstr not in MON:
                     bot.reply_to(message, "❌ Month samjha nahi. Jaise: save as 1 oct 22 baje")
                     return
-                yr = datetime.now().year
-                dt = datetime(yr, MON[mstr], dyy, hr, mi)
-                ts = dt.timestamp() - IST
+                yr = today_ist().year
+                dt = datetime(yr, MON[mstr], dyy, hr, mi, tzinfo=IST_TZ)
+                ts = dt.timestamp()
                 orig = message.reply_to_message.text or ""
                 p_mnp = parse_mnp(orig)
                 p_bal = parse_bal(orig)
                 if p_mnp:
                     get_db().insert_one({"text": orig, "timestamp": ts, "date_str": ts_str(ts), "parsed": p_mnp})
+                    invalidate_dist_cache()
                     bot.reply_to(message, f"✅ MNP Report saved: {dt.strftime('%d %b %Y %H:%M')}")
                 elif p_bal:
                     get_db().insert_one({"text": orig, "timestamp": ts, "date_str": ts_str(ts), "type": "balance", "parsed": p_bal})
@@ -2349,48 +2373,59 @@ def handle(message):
             if not check_perm("menu", adm):
                 bot.reply_to(message, "❌ Menu currently disabled hai.")
                 return
-            from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
-            kb = InlineKeyboardMarkup(row_width=2)
-            kb.add(
-                InlineKeyboardButton("📊 Graphs", callback_data="menu_graphs"),
-                InlineKeyboardButton("📈 Projection", callback_data="menu_proj"),
-                InlineKeyboardButton("🎯 Performance", callback_data="menu_perf"),
-                InlineKeyboardButton("🚨 Stock Check", callback_data="stock_check"),
-                InlineKeyboardButton("⚖️ Distributors", callback_data="dist_compare"),
-                InlineKeyboardButton("📋 Weekly Summary", callback_data="weekly_summary"),
-            )
-            if adm:
-                kb.add(
-                    InlineKeyboardButton("📅 Month vs Month", callback_data="mom_compare"),
-                    InlineKeyboardButton("🏆 Best/Worst", callback_data="best_worst"),
-                    InlineKeyboardButton("📊 Distributor Charts", callback_data="menu_dist"),
-                    InlineKeyboardButton("🏆 Peak Hours", callback_data="peak_hours"),
-                    InlineKeyboardButton("🎯 Target Status", callback_data="tgt_status"),
-                )
+            kb = build_main_menu_kb(adm)
             bot.reply_to(message, "🤖 DTR Mainpuri Bot Menu\n\nKya dekhna chahte ho?", reply_markup=kb)
             return
 
         # ===== PART 9 CONTINUES HERE =====
-        # (next part me handle ke remaining sections aayenge)
         _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_bot)
 
     except Exception as e:
         try:
             bot.reply_to(message, "Error: " + str(e))
-        except:
+        except Exception:
             pass
 
 # ==================== PART 8 END ====================
 # ============================================================
-# Part 9/10: _handle_part2() — Remaining Commands
+# Part 9/10: _handle_part2() — Remaining Commands & Helpers
 # ============================================================
+
+def format_target_status():
+    s = get_settings()
+    known = _known_dist_names()
+    lines = ["🎯 Current Targets", ""]
+    for period, plabel in [("day", "📆 Daily"), ("week", "📊 Weekly"), ("month", "📅 Monthly")]:
+        lines.append(plabel + ":")
+        seen_display = set()
+        for k, v in sorted(s.items()):
+            prefix = f"target_{period}_"
+            if k.startswith(prefix) and v:
+                name_key = k[len(prefix):]
+                display = None
+                for n in known:
+                    if sanitize_key(n) == name_key:
+                        display = n
+                        break
+                if not display and name_key == "uday":
+                    display = "Uday Comm Agr"
+                if not display and name_key == "mv":
+                    display = "Maa Vaishno Telecom"
+                if display and normalize_name(display) not in seen_display:
+                    seen_display.add(normalize_name(display))
+                    lines.append(f"  • {display}: {v}")
+        if not seen_display:
+            lines.append("  (koi target set nahi)")
+        lines.append("")
+    return "\n".join(lines)
+
 
 def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_bot):
     """handle() ka baaki hissa: graphs, reports, achievements, projections, etc."""
     try:
         # ===== DISTRIBUTOR-SPECIFIC CHARTS =====
         dist_pattern = get_dist_pattern()
-        dcm = re.search(rf'\b({dist_pattern})\b.*\b(bar|line)\b', lo)
+        dcm = re.search(rf'({dist_pattern}).*\b(bar|line)\b', lo, re.I)
         if dcm and ("chart" in lo or "graph" in lo or lo.strip().startswith(dcm.group(1))):
             if not check_perm("graphs", adm):
                 bot.reply_to(message, "❌ Currently disabled.")
@@ -2422,7 +2457,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
 
         # ===== MOM =====
         if ("month compare" in lo or "mtd vs last" in lo or "mom" in lo or
-            ("month" in lo and "compare" in lo)):
+                ("month" in lo and "compare" in lo)):
             bot.reply_to(message, mom_compare())
             return
 
@@ -2440,13 +2475,14 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             if not check_perm("peak_hours", adm):
                 bot.reply_to(message, "❌ Currently disabled.")
                 return
+            today = today_ist()
             day_found = None
             if "kal" in lo or "yesterday" in lo:
-                day_found = datetime.now().date() - timedelta(days=1)
+                day_found = today - timedelta(days=1)
             elif "aaj" in lo or "today" in lo:
-                day_found = datetime.now().date()
+                day_found = today
             elif "parso" in lo:
-                day_found = datetime.now().date() - timedelta(days=2)
+                day_found = today - timedelta(days=2)
             else:
                 dm = re.search(r'(\d{1,2})\s*([a-z]{3,9})', lo)
                 if dm:
@@ -2454,12 +2490,12 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
                         dyy = int(dm.group(1))
                         mstr = dm.group(2).lower()[:3]
                         if mstr in MON and 1 <= dyy <= 31:
-                            yr = datetime.now().year
+                            yr = today.year
                             cand = datetime(yr, MON[mstr], dyy).date()
-                            if cand > datetime.now().date():
-                                cand = datetime(yr-1, MON[mstr], dyy).date()
+                            if cand > today:
+                                cand = datetime(yr - 1, MON[mstr], dyy).date()
                             day_found = cand
-                    except:
+                    except Exception:
                         pass
             if day_found:
                 bot.reply_to(message, peak_hour_for_date(day_found))
@@ -2477,8 +2513,8 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             if not check_perm("working_hours", adm):
                 bot.reply_to(message, "❌ Sirf admins.")
                 return
-            a = int(whm.group(1)) + (int(whm.group(2))/60 if whm.group(2) else 0)
-            b = int(whm.group(3)) + (int(whm.group(4))/60 if whm.group(4) else 0)
+            a = int(whm.group(1)) + (int(whm.group(2)) / 60 if whm.group(2) else 0)
+            b = int(whm.group(3)) + (int(whm.group(4)) / 60 if whm.group(4) else 0)
             set_wh(a, b)
             bot.reply_to(message, f"✅ Working hours set: {int(a)}:00 se {int(b)}:00")
             return
@@ -2488,9 +2524,9 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             bot.reply_to(message, f"⏰ Current working hours: {int(a)}:00 se {int(b)}:00")
             return
 
-        # ===== TARGET SETTING (short name, case-insensitive) =====
+        # ===== TARGET SETTING (short name / full name, case-insensitive) =====
         # Weekly: "se week tgt 500" / "SE WEEK TGT 500"
-        wtm = re.search(rf'^({dist_pattern})\s+week\s+(?:target|tgt)\s+(\d+)$', lo)
+        wtm = re.search(rf'^({dist_pattern})\s+week\s+(?:target|tgt)\s+(\d+)$', lo, re.I)
         if wtm and (is_tag or is_priv):
             if not check_perm("target_set", adm):
                 bot.reply_to(message, "❌ Sirf admins.")
@@ -2506,7 +2542,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             return
 
         # Monthly: "se month tgt 2000"
-        mtm = re.search(rf'^({dist_pattern})\s+month\s+(?:target|tgt)\s+(\d+)$', lo)
+        mtm = re.search(rf'^({dist_pattern})\s+month\s+(?:target|tgt)\s+(\d+)$', lo, re.I)
         if mtm and (is_tag or is_priv):
             if not check_perm("target_set", adm):
                 bot.reply_to(message, "❌ Sirf admins.")
@@ -2522,7 +2558,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             return
 
         # Daily: "se tgt 100" / "se target 100"
-        tg = re.search(rf'^({dist_pattern})\s+(?:target|tgt)\s+(\d+)$', lo)
+        tg = re.search(rf'^({dist_pattern})\s+(?:target|tgt)\s+(\d+)$', lo, re.I)
         if tg and (is_tag or is_priv):
             if not check_perm("target_set", adm):
                 bot.reply_to(message, "❌ Sirf admins.")
@@ -2538,7 +2574,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             return
 
         # Reverse: "target set se 100" / "tgt se 100"
-        tg2 = re.search(rf'^(?:target|tgt)\s+(?:set\s+)?({dist_pattern})\s+(\d+)$', lo)
+        tg2 = re.search(rf'^(?:target|tgt)\s+(?:set\s+)?({dist_pattern})\s+(\d+)$', lo, re.I)
         if tg2 and (is_tag or is_priv):
             if not check_perm("target_set", adm):
                 bot.reply_to(message, "❌ Sirf admins.")
@@ -2555,32 +2591,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
 
         # Target status
         if ("target" in lo or "tgt" in lo) and any(w in lo for w in ["status", "kitna", "check", "dikhao"]):
-            s = get_settings()
-            lines = ["🎯 Current Targets", ""]
-            for period, plabel in [("day", "📆 Daily"), ("week", "📊 Weekly"), ("month", "📅 Monthly")]:
-                lines.append(plabel + ":")
-                found = False
-                for k, v in s.items():
-                    prefix = f"target_{period}_"
-                    if k.startswith(prefix) and v:
-                        name_key = k[len(prefix):]
-                        # Map key back to display name
-                        display = None
-                        for n in _known_dist_names():
-                            if sanitize_key(n) == name_key:
-                                display = n
-                                break
-                        if not display and name_key == "uday":
-                            display = "Uday Comm Agr"
-                        if not display and name_key == "mv":
-                            display = "Maa Vaishno Telecom"
-                        if display:
-                            lines.append(f"  • {display}: {v}")
-                            found = True
-                if not found:
-                    lines.append("  (koi target set nahi)")
-                lines.append("")
-            bot.reply_to(message, "\n".join(lines))
+            bot.reply_to(message, format_target_status())
             return
 
         # ===== STOCK CHECK =====
@@ -2646,7 +2657,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             return
 
         # ===== CUSTOM REPORT (per distributor) =====
-        cr = re.search(rf'^({dist_pattern})\s*(?:ka\s*)?report$', lo)
+        cr = re.search(rf'^({dist_pattern})\s*(?:ka\s*)?report(?:\s+\d+\s*(?:din|days))?$', lo, re.I)
         if cr:
             if not check_perm("custom_report", adm):
                 bot.reply_to(message, "❌ Currently disabled.")
@@ -2671,7 +2682,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
                     if mstr in MON and 1 <= dyy <= 31:
                         bot.reply_to(message, proj_till(dyy, MON[mstr]))
                         return
-                except:
+                except Exception:
                     pass
             if any(w in lo for w in ["week", "hafte", "saaptah"]):
                 bot.reply_to(message, proj_week())
@@ -2730,9 +2741,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             mtd = "mtd" in lo
             wa = any(w in lo for w in ["sabhi", "full", "teeno", "all", "sab", "sare"])
             bot.send_message(message.chat.id, "⏳ Graph ban raha hai...")
-            if wa:
-                ts = ["bar", "line"]
-            elif wb and wl:
+            if wa or (wb and wl):
                 ts = ["bar", "line"]
             elif wl:
                 ts = ["line"]
@@ -2740,10 +2749,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
                 ts = ["bar"]
             for t in ts:
                 try:
-                    if t == "bar":
-                        u = bar_chart(dy, mtd=mtd)
-                    else:
-                        u = line_chart(dy, mtd=mtd)
+                    u = bar_chart(dy, mtd=mtd) if t == "bar" else line_chart(dy, mtd=mtd)
                     bot.send_photo(message.chat.id, u)
                     time.sleep(1)
                 except Exception as ge:
@@ -2758,7 +2764,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             bot.reply_to(message, weekly_sum())
             try:
                 bot.send_photo(message.chat.id, line_chart(7))
-            except:
+            except Exception:
                 pass
             return
 
@@ -2769,7 +2775,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
             bot.reply_to(message, monthly_sum())
             try:
                 bot.send_photo(message.chat.id, line_chart(mtd=True))
-            except:
+            except Exception:
                 pass
             return
 
@@ -2786,9 +2792,10 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
                 if t or d:
                     an.append((d, t))
             if len(an) >= 2:
+                today = today_ist()
                 a1, a2 = an[0], an[1]
-                d1 = a1[0] or (datetime.now().date() - timedelta(days=1))
-                d2 = a2[0] or datetime.now().date()
+                d1 = a1[0] or (today - timedelta(days=1))
+                d2 = a2[0] or today
                 t1 = a1[1] or (12, 0)
                 t2 = a2[1] or (12, 0)
                 r1 = find_rep(d1, t1[0], t1[1])
@@ -2821,7 +2828,7 @@ def _handle_part2(message, text, lo, ct, adm, uid, un, is_priv, is_tag, is_rep_b
     except Exception as e:
         try:
             bot.reply_to(message, "Error: " + str(e))
-        except:
+        except Exception:
             pass
 
 
@@ -2842,23 +2849,23 @@ def ampm(t, i, h):
     if h >= 13:
         return h
     if h == 12:
-        c = t[max(0,i-20):i+30]
+        c = t[max(0, i - 20):i + 30]
         return 0 if re.search(r'raat|night', c) else 12
-    c = t[max(0,i-20):i+30]
+    c = t[max(0, i - 20):i + 30]
     if re.search(r'subah|subha|morning|\bam\b', c):
         return h
     if re.search(r'dophar|dopahar|afternoon', c):
-        return h+12 if h<12 else h
+        return h + 12 if h < 12 else h
     if re.search(r'shaam|sham|evening', c):
-        return h+12 if h<12 else h
+        return h + 12 if h < 12 else h
     if re.search(r'raat|night|\bpm\b', c):
-        return h+12 if h<12 else h
+        return h + 12 if h < 12 else h
     return h
 
 
 def ext_date(t):
     L = t.lower()
-    td = datetime.now().date()
+    td = today_ist()
     if re.search(r'\bkal\b', L) or "yesterday" in L:
         return td - timedelta(days=1)
     if re.search(r'\baaj\b', L) or "today" in L or "abhi" in L:
@@ -2866,13 +2873,14 @@ def ext_date(t):
     if re.search(r'\bparso\b', L):
         return td - timedelta(days=2)
     m = re.search(r'(\d{1,2})\s*(?:st|nd|rd|th)?\s*([a-z]+)', L)
-    if m and m.group(2) in MON:
+    if m and m.group(2)[:3] in MON:
         try:
-            c = datetime(td.year, MON[m.group(2)], int(m.group(1))).date()
+            mon_num = MON[m.group(2)[:3]]
+            c = datetime(td.year, mon_num, int(m.group(1))).date()
             if c > td:
-                c = datetime(td.year-1, MON[m.group(2)], int(m.group(1))).date()
+                c = datetime(td.year - 1, mon_num, int(m.group(1))).date()
             return c
-        except:
+        except Exception:
             pass
     return None
 
@@ -2894,39 +2902,102 @@ def best_worst(days=30):
     ])
 
 
-def peak_hours(days=7):
-    now = datetime.now()
+def peak_hour_for_date(target_date):
     ws_h, we_h = 7, 21
-    s = now - timedelta(days=days-1)
-    us = s.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() - IST
+    s = day_start_ts(target_date)
+    e = s + 86400
+    reps = list(get_db().find({
+        "timestamp": {"$gte": s, "$lt": e},
+        "text": {"$regex": "FTA MNP|FTD"}
+    }).sort("timestamp", 1))
+    if len(reps) < 2:
+        return f"❌ {target_date.strftime('%d %b')} ke liye kam se kam 2 reports chahiye."
+
+    hr_total, partner_hr = {}, {}
+    prev_data, prev_ts = {}, None
+    for r in reps:
+        p = r.get("parsed") or parse_mnp(r.get("text", ""))
+        if not p:
+            continue
+        ct = (p.get("total") or {}).get("total", 0)
+        h = ts_to_ist(prev_ts).hour if prev_ts else 0
+
+        if prev_data.get("total", 0) > 0 and prev_ts and ws_h <= h < we_h:
+            diff = ct - prev_data["total"]
+            if diff > 0:
+                hr_total[h] = hr_total.get(h, 0) + diff
+
+        for n, v_dict in p.get("distributors", {}).items():
+            norm = normalize_name(n)
+            curr = v_dict.get("total", 0)
+            if prev_data.get(norm, 0) > 0 and prev_ts and ws_h <= h < we_h:
+                diff = curr - prev_data[norm]
+                if diff > 0:
+                    partner_hr.setdefault(norm, {})
+                    partner_hr[norm][h] = partner_hr[norm].get(h, 0) + diff
+
+        prev_data["total"] = ct
+        for n, v in p.get("distributors", {}).items():
+            prev_data[normalize_name(n)] = v.get("total", 0)
+        prev_ts = r["timestamp"]
+
+    if not hr_total:
+        return f"❌ {target_date.strftime('%d %b')} ko working hours (7 AM - 9 PM) me koi growth nahi mili."
+
+    ranked = sorted(hr_total.items(), key=lambda x: -x[1])
+    lines = [f"🕐 Peak Hours ({target_date.strftime('%d %b %Y')})", "⏰ 7:00 AM - 9:00 PM", "", "🌟 Overall (Total):"]
+    for i, (h, val) in enumerate(ranked[:3], 1):
+        medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉"
+        lines.append(f"{medal} {h:02d}:00 - {h+1:02d}:00 → +{val} MNP")
+
+    if partner_hr:
+        lines.append("\n👥 Partner-wise:")
+        for norm, hrs in sorted(partner_hr.items()):
+            display = get_display_name(norm)
+            p_ranked = sorted(hrs.items(), key=lambda x: -x[1])
+            if p_ranked:
+                lines.append(f"\n{get_dist_emoji(display)} {display}:")
+                for i, (h, val) in enumerate(p_ranked[:2], 1):
+                    lines.append(f"  {i}. {h:02d}:00 - {h+1:02d}:00 (+{val} MNP)")
+
+    return "\n".join(lines)
+
+
+def peak_hours(days=7):
+    ws_h, we_h = 7, 21
+    start_d = today_ist() - timedelta(days=days - 1)
+    us = day_start_ts(start_d)
     reps = list(get_db().find({"timestamp": {"$gte": us}, "text": {"$regex": "FTA MNP|FTD"}}).sort("timestamp", 1))
-    if not reps: return "❌ Koi report nahi mili."
-    
+    if not reps:
+        return "❌ Koi report nahi mili."
+
     bd = {}
     for r in reps:
-        k = time.strftime("%Y-%m-%d", time.gmtime(r["timestamp"] + IST))
+        k = ts_to_ist(r["timestamp"]).strftime("%Y-%m-%d")
         bd.setdefault(k, []).append(r)
-        
-    hr_total, hr_days, partner_hr = {}, {}, {}
-    
+
+    hr_total, hr_days = {}, {}
+    partner_hr, partner_hr_days = {}, {}
+
     for k, rr in bd.items():
         prev_data, prev_ts = {}, None
         day_hours, day_partner_hours = set(), {}
-        
+
         for r in rr:
             p = r.get("parsed") or parse_mnp(r.get("text", ""))
-            if not p: continue
-            
+            if not p:
+                continue
+
             ct = (p.get("total") or {}).get("total", 0)
-            h = datetime.fromtimestamp(prev_ts + IST).hour if prev_ts else 0
-            
+            h = ts_to_ist(prev_ts).hour if prev_ts else 0
+
             # Overall logic
             if prev_data.get("total", 0) > 0 and prev_ts and ws_h <= h < we_h:
                 d = ct - prev_data["total"]
-                if d > 0: 
+                if d > 0:
                     hr_total[h] = hr_total.get(h, 0) + d
                     day_hours.add(h)
-            
+
             # Partner-wise logic
             for n, v_dict in p.get("distributors", {}).items():
                 norm = normalize_name(n)
@@ -2934,45 +3005,50 @@ def peak_hours(days=7):
                 if prev_data.get(norm, 0) > 0 and prev_ts and ws_h <= h < we_h:
                     diff = curr - prev_data[norm]
                     if diff > 0:
-                        partner_hr.setdefault(norm, {}).setdefault(h, 0)
-                        partner_hr[norm][h] += diff
+                        partner_hr.setdefault(norm, {})
+                        partner_hr[norm][h] = partner_hr[norm].get(h, 0) + diff
                         day_partner_hours.setdefault(norm, set()).add(h)
-            
+
             prev_data["total"] = ct
-            for n, v in p.get("distributors", {}).items(): 
+            for n, v in p.get("distributors", {}).items():
                 prev_data[normalize_name(n)] = v.get("total", 0)
             prev_ts = r["timestamp"]
-            
-        for h in day_hours: 
+
+        for h in day_hours:
             hr_days[h] = hr_days.get(h, 0) + 1
-        
-    if not hr_total: return "❌ Working hours (7 AM - 9 PM) me koi data nahi mila."
-    
+        for norm, hrs_set in day_partner_hours.items():
+            partner_hr_days.setdefault(norm, {})
+            for h in hrs_set:
+                partner_hr_days[norm][h] = partner_hr_days[norm].get(h, 0) + 1
+
+    if not hr_total:
+        return "❌ Working hours (7 AM - 9 PM) me koi data nahi mila."
+
     # Overall Top 3
     combined = sorted([(h, int(tot / hr_days.get(h, 1))) for h, tot in hr_total.items()], key=lambda x: -x[1])
     lines = [f"🕐 Peak Hours (Last {days} Days)", "⏰ 7:00 AM - 9:00 PM", "", "🌟 Overall (Total):"]
     for i, (h, avg) in enumerate(combined[:3], 1):
         lines.append(f"{'🥇' if i==1 else '🥈' if i==2 else '🥉'} {h:02d}:00 - {h+1:02d}:00 → avg {avg} MNP")
-        
+
     # Partner-wise Top 2
     lines.append("\n👥 Partner-wise:")
-    for norm, hrs in partner_hr.items():
+    for norm, hrs in sorted(partner_hr.items()):
         display = get_display_name(norm)
-        p_combined = sorted([(h, int(tot / hr_days.get(h, 1))) for h, tot in hrs.items()], key=lambda x: -x[1])
+        p_days = partner_hr_days.get(norm, {})
+        p_combined = sorted([(h, int(tot / p_days.get(h, 1))) for h, tot in hrs.items()], key=lambda x: -x[1])
         if p_combined:
             lines.append(f"\n{get_dist_emoji(display)} {display}:")
             for i, (h, avg) in enumerate(p_combined[:2], 1):
                 lines.append(f"  {i}. {h:02d}:00 - {h+1:02d}:00 (avg {avg}/din)")
-                
+
     return "\n".join(lines)
+
 
 def send_mtd_with_btn(chat_id, reply_to_msg=None):
     text = month_ach()
-    # Koi target set hai kya check karo
     s = get_settings()
     has_tgt = any(k.startswith("target_month_") and v for k, v in s.items())
     if has_tgt:
-        from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
         kb = InlineKeyboardMarkup(row_width=1)
         kb.add(InlineKeyboardButton("📊 Daily Required as per Gap", callback_data="gap_daily"))
         if reply_to_msg:
@@ -2987,7 +3063,7 @@ def send_mtd_with_btn(chat_id, reply_to_msg=None):
 
 # ==================== PART 9 END ====================
 # ============================================================
-# Part 10/10: Callback Handlers, Welcome, Final Assembly
+# Part 10/10: Callback Handlers, Welcome, Targets, Webhook
 # ============================================================
 
 # ==================== CALLBACK HANDLERS ====================
@@ -3002,14 +3078,13 @@ def cb(call):
         uid = call.from_user.id
         un = call.from_user.username
         adm = is_admin(uid, un)
-        from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
         # ===== MAIN MENU =====
         if d == "menu_main":
             kb = build_main_menu_kb(adm)
             try:
                 bot.edit_message_text("🤖 DTR Mainpuri Bot Menu\n\nKya dekhna chahte ho?", cid, mid, reply_markup=kb)
-            except:
+            except Exception:
                 bot.send_message(cid, "🤖 DTR Mainpuri Bot Menu\n\nKya dekhna chahte ho?", reply_markup=kb)
             return
 
@@ -3027,7 +3102,7 @@ def cb(call):
             kb.add(InlineKeyboardButton("🔙 Back to Menu", callback_data="menu_main"))
             try:
                 bot.edit_message_text("📊 Graphs Menu\n\nKaunsa graph chahiye?", cid, mid, reply_markup=kb)
-            except:
+            except Exception:
                 bot.send_message(cid, "📊 Graphs Menu\n\nKaunsa graph chahiye?", reply_markup=kb)
             return
 
@@ -3063,7 +3138,7 @@ def cb(call):
             )
             try:
                 bot.edit_message_text("📈 Projection Menu\n\nKya dekhna chahte ho?", cid, mid, reply_markup=kb)
-            except:
+            except Exception:
                 bot.send_message(cid, "📈 Projection Menu\n\nKya dekhna chahte ho?", reply_markup=kb)
             return
 
@@ -3103,7 +3178,7 @@ def cb(call):
             )
             try:
                 bot.edit_message_text("🎯 Performance Menu\n\nKya dekhna chahte ho?", cid, mid, reply_markup=kb)
-            except:
+            except Exception:
                 bot.send_message(cid, "🎯 Performance Menu\n\nKya dekhna chahte ho?", reply_markup=kb)
             return
 
@@ -3168,7 +3243,7 @@ def cb(call):
             bot.send_message(cid, weekly_sum())
             try:
                 bot.send_photo(cid, line_chart(7))
-            except:
+            except Exception:
                 pass
             return
 
@@ -3199,7 +3274,7 @@ def cb(call):
             kb.add(InlineKeyboardButton("🔙 Back to Menu", callback_data="menu_main"))
             try:
                 bot.edit_message_text("📊 Distributor Charts\n\nKaunsa distributor?", cid, mid, reply_markup=kb)
-            except:
+            except Exception:
                 bot.send_message(cid, "📊 Distributor Charts\n\nKaunsa distributor?", reply_markup=kb)
             return
 
@@ -3232,42 +3307,17 @@ def cb(call):
             if not check_perm("target_status", adm):
                 bot.send_message(cid, "❌ Currently disabled hai.")
                 return
-            s = get_settings()
-            lines = ["🎯 Current Targets", ""]
-            for period, plabel in [("day", "📆 Daily"), ("week", "📊 Weekly"), ("month", "📅 Monthly")]:
-                lines.append(plabel + ":")
-                found = False
-                for k, v in s.items():
-                    prefix = f"target_{period}_"
-                    if k.startswith(prefix) and v:
-                        name_key = k[len(prefix):]
-                        display = None
-                        for n in _known_dist_names():
-                            if sanitize_key(n) == name_key:
-                                display = n
-                                break
-                        if not display and name_key == "uday":
-                            display = "Uday Comm Agr"
-                        if not display and name_key == "mv":
-                            display = "Maa Vaishno Telecom"
-                        if display:
-                            lines.append(f"  • {display}: {v}")
-                            found = True
-                if not found:
-                    lines.append("  (koi target set nahi)")
-                lines.append("")
-            bot.send_message(cid, "\n".join(lines))
+            bot.send_message(cid, format_target_status())
             return
 
     except Exception as e:
         try:
             bot.send_message(cid, f"Error: {str(e)}")
-        except:
+        except Exception:
             pass
 
 
 def build_main_menu_kb(adm):
-    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
         InlineKeyboardButton("📊 Graphs", callback_data="menu_graphs"),
@@ -3347,7 +3397,6 @@ def set_target(name, v, period="day"):
         upd_setting(f"target_{period}_mv", v)
 
 
-# ==================== BOT START ====================
 # ==================== WEBHOOK ROUTES (Vercel) ====================
 
 @app.route('/webhook', methods=['POST'])
@@ -3397,7 +3446,6 @@ def delete_webhook_route():
     except Exception as e:
         return f"❌ Error: {e}", 500
 
-# ==================== PART 10 END ====================
 
 @app.route('/init', methods=['GET'])
 def init_route():
@@ -3409,3 +3457,5 @@ def init_route():
 
 # Vercel Serverless Entry Point
 handler = app
+
+# ==================== PART 10 END ====================
